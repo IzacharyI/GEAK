@@ -5477,6 +5477,38 @@ async function persistMegaCandidateState(currentRound, finalizing) {
   return true;
 }
 
+// A direction declaring, or a lane Verify measured at, no fewer launches than the baseline can never
+// pass the launch criterion: refuse it before authoring (an attention run spent rounds on a 33-launch
+// chunk pipeline against a 5-launch baseline, then resumed it by declaring 2).
+function megaLaunchGateVerdict(d) {
+  const base = Number(A.baseline_launch_count);
+  if (!Number.isFinite(base)) return null;
+  const launches = topologyLaunchCount(d && d.target_topology);
+  const rec = megaCandidateById(d && d.candidate_id);
+  const measured = Number(rec && rec.launches);
+  const n = Number.isFinite(measured) && measured >= base ? measured : launches;
+  if (!Number.isFinite(n) || n < base) return null;
+  return { pass: false, reason: `${n === measured ? `lane ${d.candidate_id} measured` : 'target_topology declares'} ` +
+    `${n} launches, not fewer than the baseline's ${base}; the launch criterion rejects it at scoring, so ` +
+    'plan a new lane whose every bucket uses fewer launches' };
+}
+
+// Rebinding must not turn a valid new lane into one refused every round until the refusal stop:
+// then park the WIP (resumable) and keep the Planner's lane. Returns true when it parked.
+function megaParkWipForPlannerLane(currentRound, raw, bound) {
+  const planIr = analysis && analysis.mega_plan_ir;
+  const plannerId = String(raw.candidate_id || '');
+  if (!plannerId || plannerId === bound.candidate_id || !raw.target_topology ||
+      !megaTopologyVerdict(raw, planIr, ALLOW_PARTIAL_FUSION).pass ||
+      megaTopologyVerdict(bound, planIr, ALLOW_PARTIAL_FUSION).pass) return false;
+  megaCandidateRegistry = megaCandidateRegistry.map((c) => c.id !== bound.candidate_id ? c
+    : normalizeMegaCandidate({ ...c, status: 'parked',
+      notes: `parked r${currentRound}: Planner lane ${plannerId} needs another topology. ${c.notes || ''}` }));
+  log(`Mega round ${currentRound}: parked WIP ${bound.candidate_id} (resumable); bound to it, ` +
+    `the Planner's lane ${plannerId} would be refused, so that lane starts instead.`);
+  return true;
+}
+
 function megaCandidateById(id) {
   return megaCandidateRegistry.find((c) => c.id === id) || null;
 }
@@ -5728,7 +5760,7 @@ async function planMegaCandidateTurn(currentRound, remaining, pool) {
   }
   const plannerCandidateId = String(raw.candidate_id || '');
   const bound = parkedNow ? raw : bindMegaDirectionToWip(currentRound, raw);
-  if (bound !== raw) {
+  if (bound !== raw && !megaParkWipForPlannerLane(currentRound, raw, bound)) {
     if (plannerCandidateId && plannerCandidateId !== bound.candidate_id) {
       log(`Mega round ${currentRound}: Planner requested replacement lane ${plannerCandidateId}; ` +
         `continuing recoverable WIP ${bound.candidate_id} in place instead.`);
@@ -5822,7 +5854,7 @@ async function runMegaCandidateTurn(currentRound, remaining) {
   const lg = roadmapLadderGate(LADDER, [d], LADDER_MEASURED);
   log(`Mega round ${currentRound}: ${lg.summary}`);
   if (lg.caveat) log(`Mega round ${currentRound}: ${lg.caveat}`);
-  const topologyVerdict = megaTopologyVerdict(
+  const topologyVerdict = megaLaunchGateVerdict(d) || megaTopologyVerdict(
     d, analysis && analysis.mega_plan_ir, ALLOW_PARTIAL_FUSION);
   if (!topologyVerdict.pass) {
     log(`Mega round ${currentRound}: TOPOLOGY CONTRACT: ${topologyVerdict.reason}`);
