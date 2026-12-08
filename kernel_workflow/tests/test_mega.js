@@ -33,7 +33,9 @@ function sandbox(opts = {}) {
     const obj = (p, r) => ({ type: 'object', properties: p, required: r || [] });
     const cfg = (o) => JSON.stringify(o), expertSkillsBlock = () => '', multiGpuBlock = () => '';
     const log = (m) => opts.logs.push(m);
-    const secondsLeft = async () => (opts.clock && opts.clock.length ? opts.clock.shift() : Infinity);
+    const vclock = opts.vclock || [];   // the clock reads around a gate (mega-v*) come from their own list
+    const secondsLeft = async (tag) => (/^mega-v/.test(tag) ? (vclock.length ? vclock.shift() : Infinity)
+      : (opts.clock && opts.clock.length ? opts.clock.shift() : Infinity));
     const bench = opts.bench || null, analysis = opts.analysis || null;
     ${block}
     return { MEGA_STRATEGY, megaGate, megaCalibrated, roleAgent, lanes: () => megaLanes, ladder: () => megaLadder, setLadder: (x) => { megaLadder = x; },
@@ -42,7 +44,7 @@ function sandbox(opts = {}) {
   `);
   const logs = [];
   return { ...env(opts.args || { target_guards: 't64', regression_floor_by_guard: { t32: 0.98 } }, agentT,
-    { logs, deadline: opts.deadline, clock: opts.clock, bench: opts.bench, analysis: opts.analysis, gpuList: opts.gpuList, perJob: opts.perJob }), calls, logs };
+    { logs, deadline: opts.deadline, clock: opts.clock, vclock: opts.vclock, bench: opts.bench, analysis: opts.analysis, gpuList: opts.gpuList, perJob: opts.perJob }), calls, logs };
 }
 const pairs = (c, base, cand, n = 4) => Array.from({ length: n }, () => ({ case: c, base_ms: base, cand_ms: cand }));
 const good = () => ({ correctness: 'pass', graph_replay: 'pass',
@@ -105,6 +107,19 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(rv2.reserve() === 900, 'never under 15 min');
   const rv3 = sandbox({ deadline: 1, args: { target_guards: 't64', mega_final_reserve_s: 2000 } }); rv3.setVerifyMax(540);
   ok(rv3.reserve() === 2000, 'a configured reserve is kept');
+
+  ok(!/\bDate\.now\(|new Date\(/.test(block.replace(/\/\/.*$/gm, '')), 'the mega block reads no Date: a workflow has none, and every gate threw (moe-v13, D48)');
+  const tv = sandbox({ deadline: 1, clock: [99999, 20000, 13000], vclock: [19000, 18460], args: { target_guards: 't64', mega_turn_s: 7000 },
+    replies: { 'mega:calibrate': { positive_control: pc }, 'mega:verify': good(), 'mega:author': { lane_id: 'a', tree: '/t', head: 'h2', correctness: 'pass', author_score: 1.2 } } });
+  await tv.MEGA_STRATEGY.beforeRound(1);
+  await tv.MEGA_STRATEGY.author(1, { lane: { id: 'a', tree: '/t', head: 'h0', attempts: 0 }, goal: 'g' });
+  ok(tv.calls.some((c) => c.label.startsWith('mega:verify')) && tv.reserve() === 1080, 'a gate is timed by the run clock: 9 min -> 18-min reserve');
+  const th = sandbox({ deadline: 1, clock: [99999, 20000, 13000], args: { target_guards: 't64', mega_turn_s: 7000 },
+    replies: { 'mega:calibrate': { positive_control: pc }, 'mega:verify': () => { throw new Error('boom'); },
+      'mega:author': { lane_id: 'a', tree: '/t', head: 'h2', correctness: 'pass', author_score: 1.2 } } });
+  await th.MEGA_STRATEGY.beforeRound(1);
+  await th.MEGA_STRATEGY.author(1, { lane: { id: 'a', tree: '/t', head: 'h0', attempts: 0 }, goal: 'g' });
+  ok(th.logs.some((m) => /a check failed: boom/.test(m)), 'a gate that throws is logged, not lost');
 
   console.log('# plan: slots, new lanes, investment floor, rewind');
   const k2 = sandbox({ replies: { 'mega:plan r1': { lanes: [{ lane_id: 'a', goal: 'g' }, { lane_id: 'b', goal: 'g' }, { lane_id: 'c', goal: 'g' }] },

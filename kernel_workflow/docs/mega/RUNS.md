@@ -59,7 +59,7 @@ not noise; the original path is the same 8 kernels.
 | moe-v12 | v12 (3a237860): width = measurement slots + 1 (EP8: 2), floor lane kept until it holds a gate, install fix | l3_mega_moe_ep8 | 2026-12-08 15:37 | 3 h incl. final (deadline 18:36, default 45-min final reserve) | 2 x 45 min per round | **void** (stopped at 1.1 h) | | | authors read moe-v10b/v11 lane trees and RUNS.md (D45); task ws36tgzz1, run wf_847e35e8-0a3 |
 | cc-attn-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40), GPUs 0-3 | l3_mega_attn (TP2) | 2026-12-08 18:15 | **1.07 h** (stopped itself; 3 h allowed) | 1 session | **1.171x** m64 (1.339 / 1.081 at m8 / m256), mega_ab 8 pairs 8/8, null <=0.95% | 7 (8 at m256) | n/a | Triton qk-norm+RoPE+KV write, own Triton paged attention (80 vs ll4mi 90 us), aiter fused AR+RMSNorm+fp8 at M<=64; $75, 112 turns |
 | attn-v12 | v12 + D45 (99a264d9), sealed tree in the run dir, GPUs 4-7 (2 slots) | l3_mega_attn (TP2) | 2026-12-08 18:16 | 2.3 h (final at 2.1 h; 43 min of 3 h unused, D46) | width 3 (slots 2 + 1), 45 min turns; r4/r5 2-4 min turns | **1.165x** m64 (1.330 / 1.040 at m8 / m256), mega_ab 8 pairs 8/8, null <=1.4%; delivered (343-line patch) | 7 | none (mono1 1-launch 0.58x) | verified 1.124x at 38 min, 1.164x at 76 min, nothing after; audit clean; 6.6 M subagent tokens; run wf_74d0d557-eca |
-| moe-v13 | v12 + D45-D47 (73c19f12), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:03 | 3 h incl. final | width 2 (EP8: 1 slot + 1), 45 min turns | running | | | compare cc-ctrl1 1.100x / moe-v11 1.119x; run wf_11552793-0c4 |
+| moe-v13 | v12 + D45-D47 (73c19f12), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:03 | stopped at 0.9 h | width 2 (EP8: 1 slot + 1), 45 min turns | **void**: no gate ran (D48) | | | floor lane 6443db6 at 1.0275x (author, 5 launches) never reached a gate: D46 called Date.now(), which a workflow lacks; run wf_11552793-0c4 |
 
 ## Decisions
 
@@ -310,3 +310,11 @@ been a full 44-min round in place of two empty ones. Next candidates, not yet ch
 **D47 (2026-12-08) An author continues while 15 min of its window remain (was 30).** attn-v12 author turns ran 10-35
 min of 45-min windows: a turn that ended after 16 min left 29 min, under the 30-min bar, so the lane sat idle while
 the round waited for its slowest lane. 15 min still covers a fresh turn's re-read (2-3 min) and one build-measure cycle.
+
+**D48 (2026-12-08) A workflow has no clock: time a gate with the run clock; a check never fails silently.** D46 timed
+each gate with `Date.now()`, which a workflow script does not have (the file says so twice). Every `megaCheck` threw;
+the author's `Promise.all` swallowed it, so moe-v13 ran 55 min with a 1.0275x head (5 launches) and a 0.705x
+7-launch stone and no gate at all. The unit sandbox runs in node, where `Date` exists, so the tests passed. Fix: the
+gate is timed by two `secondsLeft` reads; a failed check is logged; a test rejects `Date` in the mega block and one
+checks that a throwing verify is logged. Lesson for this loop: a change that touches the gate path gets a 10-min
+smoke run on GPUs before a measured run.

@@ -2658,9 +2658,10 @@ let megaCal = null; const megaCalOk = async () => !!megaCal && megaCalibrated(((
 // Independent measurement of one head; the gate decides. A later, lower result never replaces a higher one.
 async function megaCheck(l, head, round) {
   if (!(await megaCalOk())) return;
-  const t0 = Date.now();
+  const t0 = DEADLINE_EPOCH ? await secondsLeft(`mega-v${round}-${l.id}`) : Infinity;   // no Date in a workflow (D48)
   const ver = await megaVerify(l, head, `${EVAL_DIR}/round_${round}/${l.id}/verify_${head.slice(0, 7)}`, MEGA_PAIRS, `mega:verify r${round} ${l.id}`);
-  if (ver) megaVerifyMaxS = Math.max(megaVerifyMaxS, (Date.now() - t0) / 1000);
+  const t1 = ver && Number.isFinite(t0) ? await secondsLeft(`mega-v${round}-${l.id}`) : Infinity;
+  if (Number.isFinite(t1) && t0 > t1) megaVerifyMaxS = Math.max(megaVerifyMaxS, t0 - t1);
   const g = megaGate(ver, MEGA_PAIRS);
   log(`Mega r${round}: ${l.id} ${head.slice(0, 7)} author ${l.sent}x, verify ${g.score ? g.score.toFixed(4) : '-'}x ${g.pass ? 'PASS' : `fail (${g.why})`}.`);
   const n = Math.max(0, ...(ver && ver.launches || []).map((x) => megaLaunch(x.cand) || 0)) || null;   // launches per call per rank
@@ -2846,7 +2847,7 @@ const MEGA_STRATEGY = {
           (l.launches && (l.launches < fr || (l.launches === fr && l.author_score > megaLadder[fr].score * 1.02))))) {
         l.sent_key = key;
         l.sent = Math.max(l.sent || 0, l.author_score);
-        checks.push(megaCheck(l, l.head, round));
+        checks.push(megaCheck(l, l.head, round).catch((e) => log(`Mega r${round}: ${l.id} check failed: ${e && e.message || e}`)));   // never silent (D48)
       }
       empty = (!!l.head && !!head0 && (l.head.startsWith(head0) || head0.startsWith(l.head))) || (!head0 && !l.head);
       if (!DEADLINE_EPOCH) break;
