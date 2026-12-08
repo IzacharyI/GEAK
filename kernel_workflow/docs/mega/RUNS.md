@@ -16,6 +16,29 @@ layer (hidden 4096, moe_intermediate 1536, 128 experts, top-8). `l3_mega_attn` i
 RoPE, GQA, head_dim 128; hidden 4096, 32 q / 4 kv heads) that matches no released model: Qwen3-235B-A22B has 64 q
 heads, Qwen3-30B-A3B hidden 2048, Qwen3-8B 8 kv heads. Closest: Qwen3-235B-A22B attention with half the q heads.
 
+## Case matrix (stability across patterns)
+
+An architecture tuned on one or two cases can fail on the next, so mode=mega is judged on a matrix of patterns.
+`scripts/mega_cases/gen_cases.py` derives variants from the two kf_vs_cc_ut UTs (same judge and original path,
+shapes from the models' Hugging Face configs, every text an author reads rewritten); they live in
+`/sgl-workspace/mega_tasks/variants/` and stay `validated: false` until their baseline has run.
+
+| case | pattern | GPUs | what changes vs the base case |
+|---|---|---|---|
+| l3_mega_moe_ep8 (base) | Qwen3-235B-A22B MoE, EP8 | 8 | 16 experts/rank, top-8 |
+| l3_moe_qwen3_235b_ep4 | same layer, EP4 | 4 | 32 experts/rank, 3 peers |
+| l3_moe_qwen3_30b_ep8 | Qwen3-30B-A3B MoE, EP8 | 8 | hidden 2048, inter 768: small GEMMs, comm/latency bound |
+| l3_moe_mixtral_8x7b_ep8 | Mixtral-8x7B MoE, EP8 | 8 | 1 expert/rank, top-2, inter 14336: one large GEMM per rank |
+| l3_moe_dsv3_shape_ep8 | DeepSeek-V3 routed-expert shape, EP8 | 8 | hidden 7168, 256 experts (32/rank); softmax routing, no shared expert (differs from the model) |
+| l3_mega_attn (base) | Qwen3-style block, TP2 | 2 | 16 q / 2 kv per rank |
+| l3_attn_qwen3_235b_tp4 | Qwen3-235B-A22B attention, TP4 | 4 | 16 q / 1 kv per rank |
+| l3_attn_qwen3_235b_tp8 | same, TP8 | 8 | 8 q / 1 kv per rank, kv heads replicated |
+| l3_attn_qwen3_30b_tp2 | Qwen3-30B-A3B attention, TP2 | 2 | hidden 2048 |
+| l3_attn_qwen3_32b_tp4 | Qwen3-32B attention, TP4 | 4 | hidden 5120, 16 q / 2 kv per rank |
+
+Next pattern: MoE under TP (every rank holds every expert's slice of inter, tokens replicated, all-reduce instead of
+dispatch/combine) needs its own reference and original path, not only new constants.
+
 ## Baselines on this machine
 
 | case | small M | target M | large M | correctness | launches |
