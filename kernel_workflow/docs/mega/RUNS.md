@@ -207,3 +207,16 @@ the floor cannot reach (CC's own bound: fmoe reads weights at ~2.7 TB/s), one on
 against cc-ctrl1: verified gain by 1 h at least CC's 1.086x, and better than 1.100x by 3 h, or v11 is not worth its
 cost.
 
+
+### moe-v11 observations
+
+- 12:38 UTC (1.1 h): **no verified gain yet** (cc-ctrl1 had 1.086x at 40 min). Analyze was good: a measured stage
+  table (fmoe 119.7 us = 59%, five small kernels 28 us = 14%, dispatch 21, combine 32.5) and a roadmap that opens
+  the floor lane as D42 intended (fold topk+quant, fold the sorts + transpose, keep fmoe) plus comm, mega1 (on
+  target) and wonce (weights-once fmoe). Gates: floor 3846a41 fail (sent a measured loss: zero-copy combine +10 us,
+  sort policy +33 us; it returned after 22 of its 45 min with the two real levers, the fused topk+quant and the fused
+  sort, written in its `next` but not built; it never tried IntraNodeLL); wonce 0.992x fail. **GPU contention**:
+  4 lanes + 4 verifies on one 8-GPU pool, >=1 request waiting 80% of the time, 3 waiting 42%; authors spent 76-86%
+  of their turn inside GPU commands (wonce waited 28 of 35 min, floor 11 min waiting for 7.5 held). Audit: Analyze
+  `ls`-ed the two MegaMoE expert-skill dirs (file names only, no content; same class as v10b's `wc`): not void.
+  `git log` only on aiter. Author peak context 124-148K (v10b round 1: 177-250K).
