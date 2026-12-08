@@ -5,7 +5,8 @@ operator is yours: make it faster than the frozen baseline on `TARGET_GUARDS` wi
 dropping a case below `REGRESSION_FLOORS`, by any design you judge best. Speed is the goal; fewer launches is a
 means. A correct head with fewer launches than any in `LADDER` is still worth committing (it is delivered as a
 rung). `ON_TARGET` true: this lane is the one on `FUSION_TARGET` (launches per call per rank); get there first,
-then make it fast. `GOAL` is this turn's aim, `LAST_NOTE` /
+then make it fast. `FLOOR` true: give the run its first verified gain: write the small fused kernels around the tuned
+stages (flags alone rarely pay) and commit once the UT passes faster. `GOAL` is this turn's aim, `LAST_NOTE` /
 `LANE_HEAD` where the lane stands, `BEST` the best verified lane, `TURN_S` your time. `LANE_TREE` missing:
 `git clone -q PARENT_TREE LANE_TREE` and check out `PARENT_HEAD` if set; `REWIND_TO` set:
 `git -C LANE_TREE checkout -q -B lane REWIND_TO` first. `PEERS` are the other lanes (trees, heads, notes): take

@@ -2569,13 +2569,19 @@ const TARGET_GUARDS = argList(A.target_guards);
 const MEGA_FLOORS = A.regression_floor_by_guard && typeof A.regression_floor_by_guard === 'object' ? A.regression_floor_by_guard : {};
 // Width: independent full trajectories (one Claude session each on the whole operator), sized to what the 8-GPU
 // measurement can carry; they share a board and may take each other's code. The framework never decomposes the task.
-const MEGA_K = Math.max(1, parseInt(A.mega_directions || 3, 10) || 1);               // lanes per round (v10: 2 proved too few)
+// v12 (D43): by default as many lanes as measurements can run at once, plus one (an author is not always measuring),
+// at most 4. An 8-GPU case measures one at a time (2 lanes); a 2-GPU case four (4 lanes). moe-v11 ran 4 lanes on
+// one 8-GPU slot and its authors waited 1.3-2.4x the time they held the GPUs. mega_directions / mega_r1_directions
+// still set it explicitly.
+const megaSlots = () => { const r = GPU_RESOURCE || {}; return (r.fixedIds && r.fixedIds.length) ? 1
+  : Math.max(1, Math.floor(GPU_LIST.length / Math.max(1, r.gpusPerJob || 1))); };
+const megaWidth = (arg) => Math.max(1, parseInt(arg, 10) || Math.min(4, megaSlots() + 1));
+const MEGA_K_ARG = A.mega_directions, MEGA_K1_ARG = A.mega_r1_directions;
 // Investment floor; a deadline_epoch run passes a large budget and lets time end it.
 const MEGA_MIN_ATTEMPTS = Math.max(0, parseInt(A.mega_lane_min_attempts != null ? A.mega_lane_min_attempts : 6, 10) || 0);
 const MEGA_TURN_S = Math.max(600, Number(A.mega_turn_s || 10800));                    // round window: one long session
 // Round 1 is wide and short (v9): several whole designs get tried before the lead narrows to the verified evidence,
 // so a good start is less a draw (MoE: the best design came by a different route in each of three runs, D33).
-const MEGA_K1 = Math.max(1, parseInt(A.mega_r1_directions || 4, 10) || 1);
 const MEGA_TURN1_S = Math.max(600, Number(A.mega_r1_turn_s || 5400));
 const MEGA_RESERVE_S = Math.max(600, Number(A.mega_final_reserve_s || 2700));
 const MEGA_PAIRS = Math.max(4, parseInt(A.mega_pairs || 4, 10) || 4);
@@ -2592,8 +2598,8 @@ const megaLaunch = (x) => megaNum((String(x ?? '').match(/\d+/) || [])[0]);   //
 const megaEditable = () => [...new Set(((analysis && analysis.modifiable_files) || []).map((x) => String(x).split(/\s/)[0].split('*')[0].replace(/\/+$/, ''))
   .filter((x) => x && !/^\.*$/.test(x) && !x.startsWith('/') && !x.includes('..')))];
 const megaMedian = (v) => { const s = [...v].sort((a, b) => a - b), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null; };
-const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, author_score, score, launches, closed, on_target, verdict, note, next }) =>
-  ({ lane_id: id, parent, tree, head, attempts, author_score, verified_score: score, launches, closed: !!closed, on_target: !!on_target, last_verify: verdict, note, next }));
+const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, author_score, score, launches, closed, on_target, floor, verdict, note, next }) =>
+  ({ lane_id: id, parent, tree, head, attempts, author_score, verified_score: score, launches, closed: !!closed, on_target: !!on_target, floor: !!floor, last_verify: verdict, note, next }));
 // The task's fusion target (launches per call per rank, e.g. 1): one lane each round has it as its goal. MoE: 3 rounds
 // passed before anyone tried 1 kernel, 10 h in (D30); the best design came from a different route in each of 3 runs (D33).
 const MEGA_FUSE = megaNum(A.mega_fusion_target);
@@ -2635,7 +2641,7 @@ function megaGate(ver, pairsNeeded) {
 }
 
 const MEGA_PLAN_SCHEMA = obj({ lanes: { type: 'array', items: obj({ lane_id: STR, parent: STR, from_rung: NUM_N, goal: STR,
-  rewind_to: STR, on_target: BOOL }, ['lane_id', 'goal']) }, close: STRS, stop: BOOL, reasoning: STR }, ['lanes']);
+  rewind_to: STR, on_target: BOOL, floor: BOOL }, ['lane_id', 'goal']) }, close: STRS, stop: BOOL, reasoning: STR }, ['lanes']);
 const MEGA_AUTHOR_SCHEMA = obj({ lane_id: STR, tree: STR, head: STR, correctness: STR, author_score: NUM_N,
   per_case: ROWS, launches: NUM_N, note: STR, next: STR }, ['lane_id', 'tree', 'head', 'correctness']);
 const MEGA_VERIFY_SCHEMA = obj({ correctness: STR, constraints: STR, pairs: ROWS, null_pairs: ROWS, launches: ROWS,
@@ -2753,7 +2759,7 @@ const MEGA_STRATEGY = {
   },
   plan: async (round, remaining, pre) => {
     const wide = round === 1 && !megaLanes.length, turnS = wide ? MEGA_TURN1_S : MEGA_TURN_S;   // not again on a resume
-    const slots = Math.min(wide ? MEGA_K1 : MEGA_K, remaining);
+    const slots = Math.min(megaWidth(wide ? MEGA_K1_ARG : MEGA_K_ARG), remaining);
     const reply = await agentT(roleAgent('tech_lead', 'plan_round', `Round ${round}: assign up to ${slots} lane turns.`, {
       EVAL_DIR, BOARD: megaBoard(), ROUND: round, SLOTS: slots, LANES: megaTable(), LADDER: megaLadder, TURN_S: turnS, FUSION_TARGET: MEGA_FUSE,
       BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score, per_case: megaBest.per_case },
@@ -2770,13 +2776,18 @@ const MEGA_STRATEGY = {
     const take = (l, goal, rewind) => { if (picked.length < slots && l.idle_until !== round && !picked.some((d) => d.lane === l)) {
       l.rewind_to = /^[0-9a-f]{7,40}$/.test(String(rewind || '')) ? rewind : '';
       picked.push({ id: `r${round}_${l.id}`, lane: l, goal: String(goal || l.next || 'continue'), specialty: 'mega', turn_s: turnS }); } };
+    // The floor lane (D43) keeps a slot until it holds a passing gate: moe-v11 dropped it after one failed gate and
+    // nobody finished the 40-minute path the bare-CC control took.
+    const fl = megaLanes.find((l) => l.floor && !l.closed && !l.score);
+    if (fl) { const a = ((reply && reply.lanes) || []).find((x) => x.lane_id === fl.id); take(fl, a ? a.goal : fl.next, a && a.rewind_to); }
     for (const a of (reply && reply.lanes) || []) {
       if (a.on_target && live(a.lane_id)) live(a.lane_id).on_target = true;
       if (live(a.lane_id)) take(live(a.lane_id), a.goal, a.rewind_to);
       else if (/^[a-z0-9_]{1,40}$/.test(String(a.lane_id || '')) && !megaLanes.some((l) => l.id === a.lane_id)) {
         const r = megaLadder[a.from_rung], p = megaLanes.find((l) => l.id === (r ? r.lane : a.parent) && l.head);   // from a rung's stone
         const lane = { id: a.lane_id, parent: p ? p.id : 'baseline', parent_tree: p ? p.tree : CANONICAL,
-          parent_head: p ? (r ? r.head : p.head) : '', tree: `${EVAL_DIR}/lanes/${a.lane_id}`, head: '', attempts: 0, score: null, on_target: !!a.on_target };
+          parent_head: p ? (r ? r.head : p.head) : '', tree: `${EVAL_DIR}/lanes/${a.lane_id}`, head: '', attempts: 0, score: null, on_target: !!a.on_target,
+          floor: !!a.floor && !megaLanes.some((l) => l.floor) };
         if (picked.length < slots) { megaLanes.push(lane); take(lane, a.goal); }
       }
     }
@@ -2810,7 +2821,7 @@ const MEGA_STRATEGY = {
         LANE_ID: l.id, PEERS: peers, LANE_TREE: l.tree, LANE_HEAD: l.head, PARENT_TREE: l.parent_tree, PARENT_HEAD: l.parent_head,
         REWIND_TO: l.rewind_to || '', GOAL: d.goal, LAST_NOTE: l.note || '', LAST_VERIFY: l.verdict || null, BOARD: megaBoard(), TURN_S: turnS,
         BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score }, LADDER: megaLadder, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS,
-        ...(MEGA_FUSE ? { FUSION_TARGET: MEGA_FUSE, ON_TARGET: !!l.on_target } : {}),
+        ...(MEGA_FUSE ? { FUSION_TARGET: MEGA_FUSE, ON_TARGET: !!l.on_target } : {}), ...(l.floor ? { FLOOR: true } : {}),
         GPU_ID: megaGpus(), GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob),
         SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, BASELINE_PER_CASE, OUTPUT_DIR: `${EVAL_DIR}/round_${round}/${l.id}`, codebase_context: `${EVAL_DIR}/codebase_context.md`,
       }), { phase: 'Optimize', label: `mega:author r${round} ${l.id}`, schema: MEGA_AUTHOR_SCHEMA,

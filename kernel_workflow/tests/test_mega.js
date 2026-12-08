@@ -26,7 +26,7 @@ function sandbox(opts = {}) {
   const env = new Function('A', 'agentT', 'opts', `
     const MEGA = true, BUDGET = 12, WORKFLOW_DIR = '/wf', EVAL_DIR = '/e', CANONICAL = '/e/workspace';
     const COMMANDMENT = '/e/COMMANDMENT.md', TASK = 'task', BASELINE_PER_CASE = [], STATE_DIR = '', DEADLINE_EPOCH = opts.deadline || 0;
-    const GPU_JOB = 'group:0,1', GPU_SINGLE = '0', GPU_LIST = ['0', '1'], GPU_RESOURCE = { gpusPerJob: 2 };
+    const GPU_JOB = 'group:0,1', GPU_SINGLE = '0', GPU_LIST = opts.gpuList || ['0', '1'], GPU_RESOURCE = { gpusPerJob: opts.perJob || 2 };
     let cumulative = 1, finalWinner = null, noImprove = 0, bestPerCase = [];
     const history = { rounds: [] };
     const says = (v, w) => String(v == null ? '' : v).trim().toLowerCase().startsWith(w);
@@ -41,7 +41,7 @@ function sandbox(opts = {}) {
   `);
   const logs = [];
   return { ...env(opts.args || { target_guards: 't64', regression_floor_by_guard: { t32: 0.98 } }, agentT,
-    { logs, deadline: opts.deadline, clock: opts.clock, bench: opts.bench, analysis: opts.analysis }), calls, logs };
+    { logs, deadline: opts.deadline, clock: opts.clock, bench: opts.bench, analysis: opts.analysis, gpuList: opts.gpuList, perJob: opts.perJob }), calls, logs };
 }
 const pairs = (c, base, cand, n = 4) => Array.from({ length: n }, () => ({ case: c, base_ms: base, cand_ms: cand }));
 const good = () => ({ correctness: 'pass', graph_replay: 'pass',
@@ -99,7 +99,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const k2 = sandbox({ replies: { 'mega:plan r1': { lanes: [{ lane_id: 'a', goal: 'g' }, { lane_id: 'b', goal: 'g' }, { lane_id: 'c', goal: 'g' }] },
     'mega:author': { lane_id: 'x', tree: '/t', head: 'h1', correctness: 'pass', author_score: 1.3 } } });
   const d2 = (await k2.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions;
-  ok(d2.length === 3 && d2.every((d) => d.lane.scope === undefined), 'full lanes (round 1 opens up to 4 by default); the framework does not split the task');
+  ok(d2.length === 2 && d2.every((d) => d.lane.scope === undefined), 'full lanes (one measurement slot: 2 lanes by default); the framework does not split the task');
   await k2.MEGA_STRATEGY.author(1, d2[1]);
   const pp = k2.calls[k2.calls.length - 1].prompt;
   ok(/"GPU_ID":"group:0,1"/.test(pp) && !/SCOPE|WHOLE_GPU_ID/.test(pp), 'every lane works on the whole operator with the whole GPU group');
@@ -121,12 +121,12 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(p.lanes().find((l) => l.id === 'fuse').closed !== true, 'closing a lane under its floor is refused');
   ok(r2.directions.map((d) => d.lane.id).join() === 'core,fuse', 'an under-floor lane the plan skipped keeps its slot');
   ok(p.lanes().find((l) => l.id === 'core').rewind_to === 'abc1234', 'rewind_to reaches the lane');
-  const wide = sandbox({ args: { target_guards: 't64', mega_lane_min_attempts: 1 }, replies: {
+  const wide = sandbox({ args: { target_guards: 't64', mega_lane_min_attempts: 1, mega_r1_directions: 4, mega_directions: 3 }, replies: {
     'mega:plan r1': { lanes: ['mk1', 'p2pov', 'stock', 'xgemm', 'fifth'].map((x) => ({ lane_id: x, goal: x })) },
     'mega:plan r2': { lanes: [{ lane_id: 'mk1', goal: 'g' }, { lane_id: 'p2pov', goal: 'g' }] } } });
   const w1 = (await wide.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions;
   ok(w1.length === 4 && w1.every((d) => d.turn_s === 5400) && /"SLOTS":4/.test(wide.calls[0].prompt) && /"TURN_S":5400/.test(wide.calls[0].prompt),
-    'round 1 is wide and short: 4 lanes x 1.5 h by default (v9)');
+    'round 1 is wide and short: 4 lanes x 1.5 h when asked (v9)');
   wide.lanes().forEach((l) => { l.attempts = 1; });
   const w2 = (await wide.MEGA_STRATEGY.plan(2, 11, { left: Infinity })).directions;
   ok(w2.map((d) => d.lane.id).join() === 'mk1,p2pov' && w2.every((d) => d.turn_s === 10800) && !wide.lanes().some((l) => l.closed),
@@ -134,8 +134,24 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const rs = sandbox({ replies: { 'mega:plan r1': { lanes: [{ lane_id: 'a', goal: 'g' }, { lane_id: 'b', goal: 'g' }, { lane_id: 'c', goal: 'g' }] } } });
   rs.lanes().push({ id: 'a', attempts: 9 }, { id: 'b', attempts: 9 }, { id: 'c', attempts: 9 });
   rs.lanes().push({ id: 'd', attempts: 9 }); rs.calls.length = 0;
-  ok((await rs.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions.length === 3 && /"SLOTS":3/.test(rs.calls[0].prompt),
-    'a resumed run does not widen round 1 again; later rounds hold 3 lanes by default (v10)');
+  ok((await rs.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions.length === 2 && /"SLOTS":2/.test(rs.calls[0].prompt),
+    'a resumed run does not widen round 1 again; later rounds hold the default width');
+  const plan5 = { 'mega:plan r1': { lanes: ['a', 'b', 'c', 'd', 'e'].map((x) => ({ lane_id: x, goal: x })) } };
+  const width = async (o) => { const t = sandbox({ ...o, replies: plan5 }); return (await t.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions.length; };
+  const G8 = ['0', '1', '2', '3', '4', '5', '6', '7'];
+  ok(await width({ gpuList: G8, perJob: 8 }) === 2 && await width({ gpuList: G8, perJob: 4 }) === 3 && await width({ gpuList: G8, perJob: 2 }) === 4
+    && await width({ gpuList: G8, perJob: 1 }) === 4, 'width follows measurement slots + 1, at most 4: EP8 2, EP4 3, TP2 4 (D43)');
+  ok(await width({ gpuList: G8, perJob: 8, args: { mega_r1_directions: 3 } }) === 3, 'an explicit width still wins');
+  const fls = sandbox({ args: { mega_lane_min_attempts: 1 }, gpuList: G8, perJob: 8, replies: {
+    'mega:plan r1': { lanes: [{ lane_id: 'fl', goal: 'floor', floor: true }, { lane_id: 'x', goal: 'x', floor: true }] },
+    'mega:plan r2': { lanes: [{ lane_id: 'x', goal: 'g' }, { lane_id: 'y', goal: 'new' }] } } });
+  await fls.MEGA_STRATEGY.plan(1, 12, { left: Infinity });
+  ok(fls.lanes().filter((l) => l.floor).map((l) => l.id).join() === 'fl', 'one floor lane per run');
+  fls.lanes().forEach((l) => { l.attempts = 1; }); fls.lanes().find((l) => l.id === 'x').score = 1.05;
+  const f2 = (await fls.MEGA_STRATEGY.plan(2, 11, { left: Infinity })).directions.map((d) => d.lane.id);
+  ok(f2.join() === 'fl,x', 'a floor lane without a passing gate keeps its slot although the lead left it out (moe-v11, D43)');
+  fls.lanes().find((l) => l.id === 'fl').score = 1.08;
+  ok((await fls.MEGA_STRATEGY.plan(2, 11, { left: Infinity })).directions.every((d) => d.lane.id !== 'fl'), 'once it holds a gate the lead decides');
   const sw = sandbox({ deadline: 1, clock: [20000, 17000, 15000, 13000, 11000], args: { target_guards: 't64' },
     replies: { 'mega:author': (() => { let n = 0; return () => ({ lane_id: 'a', tree: '/t', head: `h${++n}`, correctness: 'pass', author_score: 1.0 }); })() } });
   await sw.MEGA_STRATEGY.author(1, { lane: { id: 'a', tree: '/t', head: 'h0', attempts: 0 }, goal: 'g', turn_s: 5400 });
@@ -366,7 +382,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(lines < 150, `role fragments + measure skill stay small (${lines} lines)`);
   const refs = frags.flatMap((f) => fs.readFileSync(f, 'utf8').match(/knowledge\/mega\/fusion\/[\w./-]+\.(md|py|h)/g) || []);
   ok(refs.length >= 2 && refs.every((r) => fs.existsSync(path.join(WF, r))), `fusion knowledge the fragments cite exists (${[...new Set(refs)].join(', ')})`);
-  ok(block.split('\n').length < 320, `the mega block stays small (${block.split('\n').length} lines)`);
+  ok(block.split('\n').length < 340, `the mega block stays small (${block.split('\n').length} lines)`);
 
   console.log(failed ? `\nFAIL: ${failed}` : '\nall passed');
   process.exit(failed ? 1 : 0);

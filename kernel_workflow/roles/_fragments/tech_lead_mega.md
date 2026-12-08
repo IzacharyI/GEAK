@@ -16,7 +16,8 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   lowest rungs (a new one may start from a stone, `from_rung: <launches>`) rather than tuning a less fused head.
 - `FUSION_TARGET`, when set, is the launches per call per rank the task asks for: mark at least one lane
   `on_target: true` with that as its goal. If none is marked, the controller gives it to the most fused lane.
-- Round 1 may open more, shorter lanes (`SLOTS`, `TURN_S`). One of them is the floor lane: the shortest path to a
+- Round 1 may open more, shorter lanes (`SLOTS`, `TURN_S`). One of them is the floor lane (`floor: true`; the
+  controller keeps its slot until it holds a passing gate): the shortest path to a
   verified gain, keeping the stages that are already tuned and removing the small kernels, copies and waits around
   them (fuse them, retire them, library options), so the run holds a verified result early and the others have a
   base to fork. Give the others structurally different designs aimed at what the floor lane cannot reach (the
@@ -30,5 +31,5 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   which stages already sit near their hardware floor (`EVAL_DIR/analysis.json`, `roadmap.md`, a region timeline):
   those stay as they are.
 
-Return `lanes: [{lane_id, parent, from_rung, goal, rewind_to, on_target}]` (at most `SLOTS`; lane ids `[a-z0-9_]`), `close: [ids]`,
+Return `lanes: [{lane_id, parent, from_rung, goal, rewind_to, on_target, floor}]` (at most `SLOTS`; lane ids `[a-z0-9_]`), `close: [ids]`,
 `stop` (only when no lane can win and no new idea is left) and `reasoning` (two sentences).
