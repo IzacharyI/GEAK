@@ -189,7 +189,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   console.log('# calibration beside round 1; verify inside the window, only above the best');
   const CAL = { positive_control: pc };
   const auth = (scores) => () => { const x = scores.shift(); return { lane_id: 'a', tree: '/e/lanes/a', head: x[0], correctness: 'pass', author_score: x[1] }; };
-  const v = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 14000, 13000],
+  const v = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 13500],
     args: { target_guards: 't64', mega_turn_s: 7000 },
     replies: { 'mega:calibrate': CAL, 'mega:verify': good(), 'mega:author': auth([['h1', 1.003], ['h2', 1.2], ['h2', 1.2]]) } });
   await v.MEGA_STRATEGY.beforeRound(1);
@@ -199,7 +199,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const vc = v.calls.filter((c) => c.label.startsWith('mega:verify'));
   ok(vc.length === 1 && lane.score > 1.15 && lane.verified_head === 'h2', 'only the head above the best is verified, once, and recorded');
   ok(v.ladder()[3] && v.ladder()[3].head === 'h2' && v.ladder()[3].beats, 'a verified head takes its rung of the fusion ladder');
-  const fz = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 14000, 13000], args: { target_guards: 't64', mega_turn_s: 7000 },
+  const fz = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 13500], args: { target_guards: 't64', mega_turn_s: 7000 },
     replies: { 'mega:calibrate': CAL, 'mega:verify': (prompt) => (/"CAND_HEAD":"f1"/.test(prompt)
       ? { ...good(), pairs: [...pairs('t64', 208, 219), ...pairs('t32', 170, 180)], launches: [{ case: 't64', base: 8, cand: 1 }] } : good()),
     'mega:author': (() => { const q = [['h2', 1.2, 3], ['f1', 0.95, 1], ['f1', 0.95, 1]];
@@ -220,7 +220,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const nx = sandbox({ deadline: 1, clock: [20000, 17000, 15000], args: { target_guards: 't64' }, replies: { 'mega:author': { lane_id: 'a', tree: '/t', head: 'h2', correctness: 'pass' } } });
   await nx.MEGA_STRATEGY.author(2, { lane: { id: 'a', tree: '/t', head: 'h1', attempts: 3, verdict: { head: 'h1', score: 0.9, pass: false, why: 'target' } }, goal: 'g' });
   ok(/"LAST_VERIFY":\{"head":"h1","score":0\.9,"pass":false,"why":"target"\}/.test(nx.calls[0].prompt), 'the author starts its next turn from its verdict');
-  const bad = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 9999], args: { target_guards: 't64', mega_turn_s: 5000 },
+  const bad = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 15500, 9999], args: { target_guards: 't64', mega_turn_s: 5000 },
     replies: { 'mega:calibrate': { positive_control: { control_pairs_pct: [-1], null_pairs_pct: [0] } }, 'mega:verify': good(),
       'mega:author': auth([['h1', 1.3], ['h1', 1.3]]) } });
   await bad.MEGA_STRATEGY.beforeRound(1);
@@ -246,7 +246,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
       author_score: scores.shift() }) } });
   const wl = { id: 'a', tree: '/e/lanes/a', head: '', attempts: 0 };
   await w.MEGA_STRATEGY.author(1, { lane: wl, goal: 'g' });
-  ok(w.calls.length === 3 && wl.attempts === 3, 'an author that returns early takes more turns while 30 min of the window remain');
+  ok(w.calls.length === 3 && wl.attempts === 3, 'an author that returns early takes more turns while 15 min of the window remain (D47)');
   const lost = sandbox({ deadline: 1, clock: [20000],
     replies: { 'mega:author': { lane_id: 'a', tree: '/t', head: 'h', correctness: 'pass', author_score: 1.1 } } });
   await lost.MEGA_STRATEGY.author(1, { lane: { id: 'a', attempts: 0 }, goal: 'g' });

@@ -305,3 +305,7 @@ round starts only with 30 min beyond it. On attn-v12 that is 18 min, so round 4 
 been a full 44-min round in place of two empty ones. Next candidates, not yet changed: let an author continue while
 10 min (not 30) of its window remain; and put the control's attention shape on the board as method, not result
 (it is in the fusion skill's spirit: reach parity stage by stage). Commit aa357bfe.
+
+**D47 (2026-12-08) An author continues while 15 min of its window remain (was 30).** attn-v12 author turns ran 10-35
+min of 45-min windows: a turn that ended after 16 min left 29 min, under the 30-min bar, so the lane sat idle while
+the round waited for its slowest lane. 15 min still covers a fresh turn's re-read (2-3 min) and one build-measure cycle.

@@ -2809,7 +2809,7 @@ const MEGA_STRATEGY = {
     return { directions: picked };
   },
   // Persistence: a lane owns the round window (d.turn_s); an author that stops early takes another turn from its own
-  // notes while 30 min remain, and a quick turn (<10 min) that commits nothing ends it. A head its author measured
+  // notes while 15 min remain (D47; 30 cut attn-v12 turns to 10-35 of 45 min), and a quick turn (<10 min) that commits nothing ends it. A head its author measured
   // above the best is verified at once, beside the next turn; the window waits only for the last verify.
   author: async (round, d) => {
     const l = d.lane, TURN = d.turn_s || MEGA_TURN_S;
@@ -2819,7 +2819,7 @@ const MEGA_STRATEGY = {
     const checks = [];
     for (let left = left0; ; left = await now()) {
       const windowS = Math.min(TURN - (left0 - left), left - megaReserve());
-      if (eng && (!(Number.isFinite(left) && windowS > 1800) || (empty && turnLeft - left < 600))) break;   // see above
+      if (eng && (!(Number.isFinite(left) && windowS > 900) || (empty && turnLeft - left < 600))) break;   // see above
       turnLeft = left; const head0 = l.head;
       l.attempts += 1;
       const turnS = Math.round(Math.max(600, Math.min(TURN, windowS)));
