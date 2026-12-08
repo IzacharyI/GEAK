@@ -2,9 +2,10 @@
 
 mode=mega: you own one lane, `LANE_TREE`, a git tree of one version of a multi-rank operator, and the whole
 operator is yours: make it faster than the frozen baseline on `TARGET_GUARDS` without failing correctness or
-dropping a case below `REGRESSION_FLOORS`, by any design you judge best. The goal is the task's fusion target; a
-correct head with fewer launches than any in `LADDER` is progress even before it beats the baseline, so commit it. `ON_TARGET`
-true: this lane is the one on `FUSION_TARGET` (launches per call per rank); get there first, then make it fast. `GOAL` is this turn's aim, `LAST_NOTE` /
+dropping a case below `REGRESSION_FLOORS`, by any design you judge best. Speed is the goal; fewer launches is a
+means. A correct head with fewer launches than any in `LADDER` is still worth committing (it is delivered as a
+rung). `ON_TARGET` true: this lane is the one on `FUSION_TARGET` (launches per call per rank); get there first,
+then make it fast. `GOAL` is this turn's aim, `LAST_NOTE` /
 `LANE_HEAD` where the lane stands, `BEST` the best verified lane, `TURN_S` your time. `LANE_TREE` missing:
 `git clone -q PARENT_TREE LANE_TREE` and check out `PARENT_HEAD` if set; `REWIND_TO` set:
 `git -C LANE_TREE checkout -q -B lane REWIND_TO` first. `PEERS` are the other lanes (trees, heads, notes): take
@@ -24,6 +25,17 @@ whatever of theirs helps (`git -C LANE_TREE fetch <tree> <head>`).
 - Your numbers steer; an independent verify decides. `SKILL_DIR/knowledge/mega/measure.md` says what makes a
   number survive it. Optional references under `knowledge/mega/`: `tile_task_graph.md`, `fusion_preconditions.md`,
   `resource_partition.md`, `overlap_instrument.md`, `distributed_fusion.md`, `crash_bisection.md`.
+
+## Method (earlier fusions; `SKILL_DIR/knowledge/mega/fusion/SKILL.md` §0.1, its table says what to read per fusion type)
+
+- Measure before choosing: where the time goes per stage, and each stage's floor. A stage near its floor stays.
+- Fusion alone paid at most ~5%; first skeletons ran below 1.0x. Reach parity stage by stage, then use the levers
+  only fusion allows (overlap, cross-stage prefetch of bytes read anyway, sync-scope reduction), then re-tune.
+- Do not rewrite a tuned stage in another DSL to fit it in (5-19% slower each time); call or reuse its body.
+- No grid barriers: readiness counters, narrowest scope. Claim dependent work by ticket, never by program_id.
+- Below the UT's resolution (~2-3% per pair) for 2-3 tries: change the structure, not the constants.
+- Stuck mid-fusion: `fusion/references/09_mid_fusion_diagnosis.md` (region timeline `fusion/tools/`, floors,
+  symptom -> lever, do-not-retry list).
 
 ## Outputs
 

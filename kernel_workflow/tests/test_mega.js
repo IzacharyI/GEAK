@@ -341,6 +341,8 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const lines = frags.concat(path.join(WF, 'knowledge', 'mega', 'measure.md'))
     .reduce((n, f) => n + fs.readFileSync(f, 'utf8').split('\n').length, 0);
   ok(lines < 150, `role fragments + measure skill stay small (${lines} lines)`);
+  const refs = frags.flatMap((f) => fs.readFileSync(f, 'utf8').match(/knowledge\/mega\/fusion\/[\w./-]+\.(md|py|h)/g) || []);
+  ok(refs.length >= 2 && refs.every((r) => fs.existsSync(path.join(WF, r))), `fusion knowledge the fragments cite exists (${[...new Set(refs)].join(', ')})`);
   ok(block.split('\n').length < 320, `the mega block stays small (${block.split('\n').length} lines)`);
 
   console.log(failed ? `\nFAIL: ${failed}` : '\nall passed');

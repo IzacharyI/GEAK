@@ -20,6 +20,12 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   on the fusion target). From round 2, spend the slots on the lanes with the strongest verified evidence (`LADDER`,
   `verified_score`); the others wait, they are not closed, and may be resumed or forked later.
 - `goal` is the outcome you want, not a procedure.
+- Method (from earlier fusions, `SKILL_DIR/knowledge/mega/fusion/SKILL.md` §0.1): fusion removes waiting, never
+  work, and alone paid at most ~5%; first skeletons ran 0.3-1.05x until every stage was back at parity. So a lane
+  that rewrites a tuned stage (in another DSL, or its own GEMM) starts behind; prefer designs that reuse the tuned
+  bodies and remove waits, joins and fixed costs around them. Before opening lanes, know where the time goes and
+  which stages already sit near their hardware floor (`EVAL_DIR/analysis.json`, `roadmap.md`, a region timeline):
+  those stay as they are.
 
 Return `lanes: [{lane_id, parent, from_rung, goal, rewind_to, on_target}]` (at most `SLOTS`; lane ids `[a-z0-9_]`), `close: [ids]`,
 `stop` (only when no lane can win and no new idea is left) and `reasoning` (two sentences).

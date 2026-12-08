@@ -160,3 +160,18 @@ baseline as ccbare: 162.1 / 200.4 / 283.8 us, root's 159.3 / 197.5 / 284.7 (with
 root-only dir; kernel_src is snapshotted every 30 s for the best-so-far curve. It loads only built-in skills and
 plugins, no MCP.
 
+
+**D41 (2026-12-08) v11a: the method goes into the prompts, the fusion skill into knowledge/.** Evidence from
+moe-v10b's transcripts: of the eight optional `knowledge/mega/` references, agents opened one, once
+(`overlap_instrument.md`); only the required `measure.md` was read (25 times, 10 agents). Optional knowledge is
+not used. Meanwhile its failures match the skill's consolidated lessons (SKILL.md §0.1, distilled from six earlier
+fusions): b rewrote the expert GEMM in Triton and measured 0.918x (lesson 8: a tuned stage rewritten in another
+DSL loses 5-19%); b and c's first skeletons were below 1.0x and the run had no time to recover (lesson 6:
+parity first); the fusion target pushed launches down before speed (lesson 2: launch count is not the cost).
+Change: the skill (SKILL.md, references, tools) is installed at `knowledge/mega/fusion/`; a five-line method
+paragraph enters tech_lead_mega.md and a six-line Method section deep_engineer_mega.md, generic mechanisms only,
+no case numbers; the author's goal reads "speed is the goal; fewer launches is a means" (the ladder and the
+on-target lane stay). *Contamination note:* the skill carries an earlier record of this MoE case (`{qwen}`,
+gfx942, tuned baseline, 1.054x). MoE-main results with v11 are knowledge-assisted, not evidence about the
+architecture; the case-matrix variants (other models, EP4, TP2/4/8), which the skill has no record of, are the
+held-out test.
