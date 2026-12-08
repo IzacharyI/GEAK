@@ -103,16 +103,23 @@ the MegaMoE expert skills and the mega_fusion expert workflow, which carry targe
   c_comm_fused fff044a, running); best author claim d 1.017x at t64. Author peak context 177-248K tokens within
   ~65 min. Audit: Analyze ran `wc -l` on the main checkout's RUNS.md (a line count, no content): not void, but it
   shows agents find the main checkout through the worktree's .git pointer, so the audit stays necessary.
-- **GPU starvation (D36 evidence).** Samples over 80 min: locks held 84% of the time, at least one request waiting
-  84%, ~1.9 requests waiting on average. Held / waited minutes: a 36 / 25, b **0 / 57**, c **0 / 46**, d 55 / 21,
-  verify 10 / 0. Two of four lanes got no GPU time in their first 80 min; single requests queued 13-14 min. The pool
-  lock is taken by polling `flock -n`, not in arrival order, and d held it with multi-arm scripts. More lanes than
-  the measurement can serve do not slow every lane a little, they stop some.
+- ~~GPU starvation~~ **retracted 08:00 UTC: sampler artifact.** The 07:18 claim (b and c held the GPUs 0 of 57 / 46
+  min, the lock taken by polling rather than in arrival order) came from two sampler bugs: a holder below
+  `timeout N bash gpu_lock.sh` (b used that wrapper in 7 of 9 requests, c in 6 of 9) was counted as waiting, and a
+  waiter's own `request_<id>.lock` flock (gpu_lease.py's liveness proof) was counted as a GPU hold. gpu_lease.py
+  already serves pool requests oldest-first (`_is_request_turn`). Both bugs are fixed and covered by
+  tests/test_mega_sampler.sh, which fails on the old logic; sampling restarted at 08:00 (gpu_samples_v2.tsv).
+  What the first 116 min still show (request counts and rocm-smi use do not depend on the split): at least one
+  request outstanding 88% of the time, two or more 75%, 2.8 on average; mean GPU use 41%, above 5% in only 52% of
+  samples. Demand exceeds one measurement at a time, and a lease does not keep the GPUs busy (process start,
+  compile, distributed init inside the lease).
 - The roadmap again sketches one-kernel / expert-GEMM / comm lanes, now without LEAN.md in reach: that split follows
   from the problem, so v10a's contamination probably did little to its lane choice (it stays void by rule).
 
-**D39 (2026-12-08, pending round 2) The 8-GPU measurement is the binding resource; width without capacity
-starves lanes.** Candidate fixes, smallest first: (1) the pool lock serves requests in arrival order (FIFO tickets),
-so a lane cannot wait forever; (2) a lease cap so one request does not hold the GPUs for a long multi-arm script;
-(3) cheaper measurement (the resident measurement service, after its concurrent-lane stress test). Decide after
-round 2 (3 lanes) whether width also goes back to 2.
+**D39 (2026-12-08, pending round 2) The 8-GPU measurement is the binding resource.** The starvation half
+was an artifact (above) and the FIFO fix already exists. Still open, decided on round-2 samples (3 lanes, fixed
+sampler): per-lane wait per request and its tail, and GPU use inside leases. Candidates, smallest first: (1) a
+lease cap so one multi-arm script cannot hold the GPUs for long; (2) cheaper measurement that keeps the process
+warm across arms (the resident measurement service, after its concurrent-lane stress test); (3) width back to 2
+only if waits, not idle leases, dominate. The 41% use suggests (2) matters more than (1).
+
