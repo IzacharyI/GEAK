@@ -133,7 +133,9 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
     'from round 2 the lead keeps 2 lanes x 3 h; the others wait, not closed (MoE v9 r2)');
   const rs = sandbox({ replies: { 'mega:plan r1': { lanes: [{ lane_id: 'a', goal: 'g' }, { lane_id: 'b', goal: 'g' }, { lane_id: 'c', goal: 'g' }] } } });
   rs.lanes().push({ id: 'a', attempts: 9 }, { id: 'b', attempts: 9 }, { id: 'c', attempts: 9 });
-  ok((await rs.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions.length === 2, 'a resumed run does not widen round 1 again');
+  rs.lanes().push({ id: 'd', attempts: 9 }); rs.calls.length = 0;
+  ok((await rs.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions.length === 3 && /"SLOTS":3/.test(rs.calls[0].prompt),
+    'a resumed run does not widen round 1 again; later rounds hold 3 lanes by default (v10)');
   const sw = sandbox({ deadline: 1, clock: [20000, 17000, 15000, 13000, 11000], args: { target_guards: 't64' },
     replies: { 'mega:author': (() => { let n = 0; return () => ({ lane_id: 'a', tree: '/t', head: `h${++n}`, correctness: 'pass', author_score: 1.0 }); })() } });
   await sw.MEGA_STRATEGY.author(1, { lane: { id: 'a', tree: '/t', head: 'h0', attempts: 0 }, goal: 'g', turn_s: 5400 });
@@ -182,6 +184,15 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
     'a new lowest rung is verified even below the baseline and kept as a stone; the fastest head stays');
   ok(/roles\/verify_engineer\.md, then \/wf\/roles\/_fragments\/verify_engineer_mega\.md/.test(vc[0].prompt),
     'verify reuses the lane verify_engineer role with its mega fragment');
+  const bd = v.calls.find((c) => c.label === 'mega:board a');
+  ok(bd && /cat >> \/e\/board\.md <<'MEGA_EOF'\n## gate a h2: PASS 1\.1556x, 3 launches; tree \/e\/lanes\/a/.test(bd.prompt),
+    'every verdict is written to the board for all authors at once (v10)');
+  ok(lane.verdict && lane.verdict.pass && lane.verdict.head === 'h2', 'the lane keeps its last verdict');
+  const fzb = fz.calls.find((c) => c.label === 'mega:board a' && /f1/.test(c.prompt));
+  ok(fzb && /## gate a f1: fail 0\.9498x, 1 launches \(target/.test(fzb.prompt), 'a failing verdict reaches the board with its reason');
+  const nx = sandbox({ deadline: 1, clock: [20000, 17000, 15000], args: { target_guards: 't64' }, replies: { 'mega:author': { lane_id: 'a', tree: '/t', head: 'h2', correctness: 'pass' } } });
+  await nx.MEGA_STRATEGY.author(2, { lane: { id: 'a', tree: '/t', head: 'h1', attempts: 3, verdict: { head: 'h1', score: 0.9, pass: false, why: 'target' } }, goal: 'g' });
+  ok(/"LAST_VERIFY":\{"head":"h1","score":0\.9,"pass":false,"why":"target"\}/.test(nx.calls[0].prompt), 'the author starts its next turn from its verdict');
   const bad = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 9999], args: { target_guards: 't64', mega_turn_s: 5000 },
     replies: { 'mega:calibrate': { positive_control: { control_pairs_pct: [-1], null_pairs_pct: [0] } }, 'mega:verify': good(),
       'mega:author': auth([['h1', 1.3], ['h1', 1.3]]) } });

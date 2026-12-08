@@ -23,7 +23,7 @@ verified beside the next turn) -> registry + state  ->  finalist re-measure -> i
                                       positive control runs beside round 1; nothing is accepted until it passes
 ```
 
-- **Lanes** (round 1: `mega_r1_directions` 4 for `mega_r1_turn_s` 1.5 h; then `mega_directions` 2): each an independent attempt at the whole operator on its own git tree,
+- **Lanes** (round 1: `mega_r1_directions` 4 for `mega_r1_turn_s` 1.5 h; then `mega_directions` 3): each an independent attempt at the whole operator on its own git tree,
   persisting across rounds; continue, open from a lane or the baseline, rewind to a commit. A lane cannot be closed
   before `mega_lane_min_attempts`. Authors see their peers and may take their code. Round 1 is wide and short (v9):
   several whole designs are tried, then the lead keeps the lanes with the strongest verified evidence and the rest
@@ -31,6 +31,13 @@ verified beside the next turn) -> registry + state  ->  finalist re-measure -> i
   launches 1.043x, own GEMM 6 launches 0.806x; r2 kept the 1-kernel and P2P lanes: 1.223x and 1.181x).
 - **Persistence**: a lane owns a 3 h window (`mega_turn_s`); an author that stops early takes another turn from
   its notes while 30 min remain; a quick turn with no new commit ends the window. Time (`deadline_epoch`) ends a run.
+- **Interaction** (v10): authors see their peers' trees, heads, notes and last verdicts each turn and may take their
+  code; every verify verdict is appended to the board by the controller the moment it lands (`## gate <lane>
+  <head>: PASS/fail <score>, <launches> (<why>)`) and handed to the lane's next turn (`LAST_VERIFY`); authors reread
+  the board after each measurement. Width after round 1 is 3 lanes (was 2): later validation found too few lanes
+  in use (user, 2026-12-08). Why: Together's ablation scored 6.20x with exchange and 4.82x without; on MoE v7 two
+  lanes took each other's code and alternated the lead to 1.52x. More lanes share the same 8-GPU measurement;
+  the resident measurement service (6x faster) stays out until it passes a concurrent-lane stress test.
 - **Gate** (`megaGate`, code): correctness, the task's stated rules (a precision rule holds when end-to-end error is
   no worse than the baseline's), graph replay, paired A/B against the frozen baseline beyond 3x the median null
   deviation with at most one losing pair in five, regression floors, launches. `megaCalibrated`: a positive control

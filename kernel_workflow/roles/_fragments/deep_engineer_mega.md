@@ -17,8 +17,10 @@ whatever of theirs helps (`git -C LANE_TREE fetch <tree> <head>`).
   GPU_ID <cmd>`; other lanes and the verifier share the GPUs.
 - Work like one long session until `TURN_S` is nearly spent. Commit every correct checkpoint (`git commit -qam`),
   slower ones included; `note` and `next` are what your next turn starts from.
-- `BOARD` is shared by every agent of this run: read it, and append (never rewrite) what another lane could use:
-  a measured number with its setup, a dead end and why, a bound, a bug. Entries start with `## <lane id> <title>`.
+- `BOARD` is shared by every agent of this run: read it, reread it after each measurement, and append (never
+  rewrite) what another lane could use: a measured number with its setup, a dead end and why, a bound, a bug.
+  Entries start with `## <lane id> <title>`; `## gate` entries are the independent verdicts, written by the
+  controller. `LAST_VERIFY` is the last verdict on your lane (score, pass, why).
 - Your numbers steer; an independent verify decides. `SKILL_DIR/knowledge/mega/measure.md` says what makes a
   number survive it. Optional references under `knowledge/mega/`: `tile_task_graph.md`, `fusion_preconditions.md`,
   `resource_partition.md`, `overlap_instrument.md`, `distributed_fusion.md`, `crash_bisection.md`.

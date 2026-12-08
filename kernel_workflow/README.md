@@ -195,10 +195,11 @@ phases. Design and evidence: `docs/mega/LEAN.md`.
 - **Lanes.** Each lane is an independent attempt at the whole operator: one deep_engineer on its own git tree that
   persists across rounds (continue, open from the baseline, another lane or a ladder rung, rewind to a commit).
   Round 1 opens up to `mega_r1_directions` (4) lanes for `mega_r1_turn_s` (5400 s); later rounds up to
-  `mega_directions` (2) for `mega_turn_s` (10800 s), chosen by verified evidence; the others wait. With
+  `mega_directions` (3) for `mega_turn_s` (10800 s), chosen by verified evidence; the others wait. With
   `mega_fusion_target` (launches per call per rank) one lane each round has it as its goal. The tech_lead plans;
   a lane cannot be closed before `mega_lane_min_attempts` (default 6).
-- **Board.** Every agent reads and appends to `EVAL_DIR/board.md`.
+- **Board.** Every agent reads and appends to `EVAL_DIR/board.md`; the controller appends each verify verdict
+  (`## gate ...`) as it lands, and a lane's next turn gets its last verdict (`LAST_VERIFY`).
 - **Gates in code.** A head its author measured above the best is measured by verify_engineer at once, beside the
   author's next turn (paired A/B, null pairs, launches per case, graph replay, the task's stated rules); `megaGate`
   decides. A positive control runs beside round 1 and must land in its band above every null pair

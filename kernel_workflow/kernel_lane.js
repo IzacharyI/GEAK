@@ -2569,7 +2569,7 @@ const TARGET_GUARDS = argList(A.target_guards);
 const MEGA_FLOORS = A.regression_floor_by_guard && typeof A.regression_floor_by_guard === 'object' ? A.regression_floor_by_guard : {};
 // Width: independent full trajectories (one Claude session each on the whole operator), sized to what the 8-GPU
 // measurement can carry; they share a board and may take each other's code. The framework never decomposes the task.
-const MEGA_K = Math.max(1, parseInt(A.mega_directions || 2, 10) || 1);               // lanes per round
+const MEGA_K = Math.max(1, parseInt(A.mega_directions || 3, 10) || 1);               // lanes per round (v10: 2 proved too few)
 // Investment floor; a deadline_epoch run passes a large budget and lets time end it.
 const MEGA_MIN_ATTEMPTS = Math.max(0, parseInt(A.mega_lane_min_attempts != null ? A.mega_lane_min_attempts : 6, 10) || 0);
 const MEGA_TURN_S = Math.max(600, Number(A.mega_turn_s || 10800));                    // round window: one long session
@@ -2592,8 +2592,8 @@ const megaLaunch = (x) => megaNum((String(x ?? '').match(/\d+/) || [])[0]);   //
 const megaEditable = () => [...new Set(((analysis && analysis.modifiable_files) || []).map((x) => String(x).split(/\s/)[0].split('*')[0].replace(/\/+$/, ''))
   .filter((x) => x && !/^\.*$/.test(x) && !x.startsWith('/') && !x.includes('..')))];
 const megaMedian = (v) => { const s = [...v].sort((a, b) => a - b), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null; };
-const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, author_score, score, launches, closed, on_target, note, next }) =>
-  ({ lane_id: id, parent, tree, head, attempts, author_score, verified_score: score, launches, closed: !!closed, on_target: !!on_target, note, next }));
+const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, author_score, score, launches, closed, on_target, verdict, note, next }) =>
+  ({ lane_id: id, parent, tree, head, attempts, author_score, verified_score: score, launches, closed: !!closed, on_target: !!on_target, last_verify: verdict, note, next }));
 // The task's fusion target (launches per call per rank, e.g. 1): one lane each round has it as its goal. MoE: 3 rounds
 // passed before anyone tried 1 kernel, 10 h in (D30); the best design came from a different route in each of 3 runs (D33).
 const MEGA_FUSE = megaNum(A.mega_fusion_target);
@@ -2653,6 +2653,11 @@ async function megaCheck(l, head, round) {
   const n = Math.max(0, ...(ver && ver.launches || []).map((x) => megaLaunch(x.cand) || 0)) || null;   // launches per call per rank
   if (g.valid && n && !(megaLadder[n] && megaLadder[n].score >= g.score)) megaLadder[n] = { lane: l.id, head, score: g.score, beats: g.pass, per_case: g.per_case };
   if (g.pass && !(l.score >= g.score)) Object.assign(l, { score: g.score, per_case: g.per_case, verified_head: head });
+  // Interaction (v10): every verdict reaches the authors now, not at the next plan: in the lane's next turn, in its
+  // peers' table, and on the board, which authors reread mid-window (Together: with exchange 6.20x, without 4.82x).
+  l.verdict = { head: head.slice(0, 7), score: g.score || null, pass: !!g.pass, why: g.why || '', launches: n };
+  await megaRun(`cat >> ${megaBoard()} <<'MEGA_EOF'\n## gate ${l.id} ${head.slice(0, 7)}: ${g.pass ? 'PASS' : 'fail'} ${g.score ? g.score.toFixed(4) + 'x' : '-'}` +
+    `${n ? `, ${n} launches` : ''}${g.why ? ` (${g.why})` : ''}; tree ${l.tree}\nMEGA_EOF`, `mega:board ${l.id}`);
 }
 function megaVerify(lane, head, outDir, pairs, label) {
   return agentT(roleAgent('verify_engineer', 'verify', `Measure lane ${lane.id} at ${head}.`, {
@@ -2802,7 +2807,7 @@ const MEGA_STRATEGY = {
       const peers = megaTable().filter((x) => x.lane_id !== l.id && !x.closed);
       eng = await agentT(roleAgent('deep_engineer', 'optimize', `Advance lane ${l.id} only.`, {
         LANE_ID: l.id, PEERS: peers, LANE_TREE: l.tree, LANE_HEAD: l.head, PARENT_TREE: l.parent_tree, PARENT_HEAD: l.parent_head,
-        REWIND_TO: l.rewind_to || '', GOAL: d.goal, LAST_NOTE: l.note || '', BOARD: megaBoard(), TURN_S: turnS,
+        REWIND_TO: l.rewind_to || '', GOAL: d.goal, LAST_NOTE: l.note || '', LAST_VERIFY: l.verdict || null, BOARD: megaBoard(), TURN_S: turnS,
         BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score }, LADDER: megaLadder, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS,
         ...(MEGA_FUSE ? { FUSION_TARGET: MEGA_FUSE, ON_TARGET: !!l.on_target } : {}),
         GPU_ID: megaGpus(), GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob),
