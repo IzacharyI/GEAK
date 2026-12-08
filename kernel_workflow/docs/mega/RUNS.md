@@ -71,3 +71,25 @@ lane), and every author read the roadmap first. By the isolation rule the run ca
 RUNS.md and LEAN.md, and the run's `workflow_dir` points there. This also keeps development in the main checkout
 from changing a live run, which reads its role files and knowledge at every agent start. The audit now also flags
 the MegaMoE expert skills and the mega_fusion expert workflow, which carry targets for MegaMoE.
+
+### moe-v10b observations
+
+- 07:18 UTC (1.35 h in, round 1 of 4 lanes x 1.5 h): lanes a_persistent (one persistent kernel, on target),
+  b_expert_gemm (own Triton expert GEMM on mori's recv layout), c_comm_fused (own HIP front + combine, 4 launches),
+  d_overlap_stock (stock components: mori IntraNodeLL dispatch, prefetch probes). No gate verdict yet (first verify,
+  c_comm_fused fff044a, running); best author claim d 1.017x at t64. Author peak context 177-248K tokens within
+  ~65 min. Audit: Analyze ran `wc -l` on the main checkout's RUNS.md (a line count, no content): not void, but it
+  shows agents find the main checkout through the worktree's .git pointer, so the audit stays necessary.
+- **GPU starvation (D36 evidence).** Samples over 80 min: locks held 84% of the time, at least one request waiting
+  84%, ~1.9 requests waiting on average. Held / waited minutes: a 36 / 25, b **0 / 57**, c **0 / 46**, d 55 / 21,
+  verify 10 / 0. Two of four lanes got no GPU time in their first 80 min; single requests queued 13-14 min. The pool
+  lock is taken by polling `flock -n`, not in arrival order, and d held it with multi-arm scripts. More lanes than
+  the measurement can serve do not slow every lane a little, they stop some.
+- The roadmap again sketches one-kernel / expert-GEMM / comm lanes, now without LEAN.md in reach: that split follows
+  from the problem, so v10a's contamination probably did little to its lane choice (it stays void by rule).
+
+**D39 (2026-12-08, pending round 2) The 8-GPU measurement is the binding resource; width without capacity
+starves lanes.** Candidate fixes, smallest first: (1) the pool lock serves requests in arrival order (FIFO tickets),
+so a lane cannot wait forever; (2) a lease cap so one request does not hold the GPUs for a long multi-arm script;
+(3) cheaper measurement (the resident measurement service, after its concurrent-lane stress test). Decide after
+round 2 (3 lanes) whether width also goes back to 2.

@@ -7,7 +7,8 @@
 ~/.claude/projects/<project>/<session>/subagents/workflows/<run id>/). The samples come from mega_gpu_sampler.py.
 
 Per agent (by its label): wall time, model calls, peak context (input + cache read + cache write tokens of one call),
-output tokens, Bash time, and Bash time in GPU commands (commands that go through gpu_lock.sh). Per role and per lane:
+output tokens, Bash time, and Bash time in GPU commands (commands that go through gpu_lock.sh; a command an author runs in the
+background is not timed here, so the samples, not this column, measure GPU queueing). Per role and per lane:
 the same, summed. From the samples: the share of time the GPUs were held, the share with at least one request waiting,
 and held/waiting time per requester (lane tree, verify or calibration dir), so contention between lanes is measured,
 not guessed.
@@ -106,7 +107,10 @@ def lane_of(label):
 
 
 def requester(cwd):
-    m = re.search(r'/lanes/([^/]+)', cwd)
+    m = re.search(r'/round_\d+/([^/]+)/(verify|final)', cwd)
+    if m:
+        return 'verify ' + m.group(1)
+    m = re.search(r'/lanes/([^/]+)', cwd) or re.search(r'/round_\d+/([^/]+)', cwd)
     if m:
         return 'lane ' + m.group(1)
     for k in ('verify', 'final', 'pc_calib', 'baseline', 'round_'):
