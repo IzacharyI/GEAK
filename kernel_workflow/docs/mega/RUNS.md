@@ -175,3 +175,16 @@ on-target lane stay). *Contamination note:* the skill carries an earlier record 
 gfx942, tuned baseline, 1.054x). MoE-main results with v11 are knowledge-assisted, not evidence about the
 architecture; the case-matrix variants (other models, EP4, TP2/4/8), which the skill has no record of, are the
 held-out test.
+
+### cc-ctrl1 observations
+
+- 11:12 UTC: bare CC **ended on its own at 11:10 (1.5 h of its 3 h)**, 184 tool calls, $183. Claimed final (its own
+  same-session runs): 147.6 / **179.9** / 271.1 us vs original 160.4 / 196.8 / 284.8 = 1.09x / **1.09x** / 1.05x, 8 -> 5
+  launches, correctness PASS (one of 7 runs at 0.0471 rel err, M=32 eager; fmoe's atomics). Design: one Triton kernel
+  for top-8 softmax + 1x128 fp8 quant, mori IntraNodeLL (~5 us alone), one Triton kernel replacing the two
+  moe_sorting kernels + partial_transpose (bit-exact vs opus), ASM fmoe and mori combine kept, buffers allocated
+  once. Tried and reverted: own Triton grouped GEMM (weights 3.8 TB/s alone, ~2.7 with the gather, slower overall),
+  CK 2-stage / other ASM tiles / concurrent fmoe / MALL prefetch, own P2P dispatch+combine (correct, but fmoe 20 us
+  slower inside it), zero-copy combine, mori launch params (+-3 us). Its bound: ASM fmoe ~123 us at M=64 (~2/3 of
+  the op). Isolation: one `ls` of four protected dirs at call 7, all "Permission denied"; nothing read. Not yet
+  re-measured by the GEAK A/B (next).
