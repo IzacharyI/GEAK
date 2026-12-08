@@ -54,7 +54,7 @@ not noise; the original path is the same 8 kernels.
 |---|---|---|---|---|---|---|---|---|---|
 | moe-v10a | v10 (11143787) | l3_mega_moe_ep8 | 2026-12-08 05:42 | stopped at 0.7 h | r1 4 x 1.5 h | **void** | | | Analyze read LEAN.md/RUNS.md (earlier runs' designs and scores); its roadmap's 4 lanes mirror MoE v9 r1 (D38) |
 | moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | stopped at 3.4 h (D40) | r1 4 x 1.5 h, then 3 (r2 at 0.8 h) | 1.017x verified (d, stock region; not re-measured) | 8 | none | at 2.7 h the old machine's new mega had ~1.29x and bare CC ~1.45x (l3_mega.png); no lane beat stock with its own kernels |
-| cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 3 h | 1 session | running | | | first control on this machine; ENV_AND_TASK.md 5.4 prompt, 3 h |
+| cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 1.5 h (stopped itself; 3 h allowed) | 1 session | **1.100x** t64 (1.090 / 1.054 at t32 / t128), mega_ab 8 pairs 8/8, null 0.35%; **1.086x at 40 min** | 5 | n/a | reuse ASM fmoe, fuse topk+quant and the sort stages, mori IntraNodeLL; $183 |
 
 ## Decisions
 
@@ -188,3 +188,21 @@ held-out test.
   slower inside it), zero-copy combine, mori launch params (+-3 us). Its bound: ASM fmoe ~123 us at M=64 (~2/3 of
   the op). Isolation: one `ls` of four protected dirs at call 7, all "Permission denied"; nothing read. Not yet
   re-measured by the GEAK A/B (next).
+- 11:55 UTC, GEAK's own final A/B (scripts/mega_ab.py, 8 ABBA pairs + 4 null pairs, root, GPUs otherwise idle) on
+  its final kernel_src: correctness pass; t32 1.090x, **t64 1.100x**, t128 1.054x, every pair won, median null
+  deviation 0.19-0.35%. 5 kernels per rank (topk_quant, IntraNodeLL dispatch, sort_prep, ASM fmoe, combine). Its
+  40-min version (the one it reverted to after a crashing experiment at 59 min) re-measures at 1.086x t64 (4 pairs,
+  4/4). It left two sweep scripts running in the background (their processes outlived it), so some of its own
+  late numbers may have been measured under load; the A/B above was not.
+
+**D42 (2026-12-08) The control beats v10 by a wide margin; v11 adds a floor lane.** Same case, this machine:
+bare CC verified 1.086x at 40 min and 1.100x at 1.5 h; moe-v10b had 1.017x verified at 2.7 h. CC's path is the
+skill's method without having read it: keep the tuned stage (ASM fmoe, ~2/3 of the time), remove the small kernels
+and waits around it, take the library's low-latency option. v10b's lanes did the opposite (rewrite the dominant
+stage) or only the last part (d: IntraNodeLL, 1.017x). What GEAK adds must be on top of that floor, not instead of
+it. v11 = v11a (D41) + the tech lead's round 1 opens a **floor lane** (shortest path to a verified gain: keep tuned
+stages, remove the small kernels, copies and waits around them, library options), and aims the other lanes at what
+the floor cannot reach (CC's own bound: fmoe reads weights at ~2.7 TB/s), one on the fusion target. Judged on 3 h
+against cc-ctrl1: verified gain by 1 h at least CC's 1.086x, and better than 1.100x by 3 h, or v11 is not worth its
+cost.
+

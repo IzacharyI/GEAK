@@ -16,8 +16,11 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   lowest rungs (a new one may start from a stone, `from_rung: <launches>`) rather than tuning a less fused head.
 - `FUSION_TARGET`, when set, is the launches per call per rank the task asks for: mark at least one lane
   `on_target: true` with that as its goal. If none is marked, the controller gives it to the most fused lane.
-- Round 1 may open more, shorter lanes (`SLOTS`, `TURN_S`): give each a structurally different whole design (one
-  on the fusion target). From round 2, spend the slots on the lanes with the strongest verified evidence (`LADDER`,
+- Round 1 may open more, shorter lanes (`SLOTS`, `TURN_S`). One of them is the floor lane: the shortest path to a
+  verified gain, keeping the stages that are already tuned and removing the small kernels, copies and waits around
+  them (fuse them, retire them, library options), so the run holds a verified result early and the others have a
+  base to fork. Give the others structurally different designs aimed at what the floor lane cannot reach (the
+  stage that dominates once the small ones are gone), one on the fusion target. From round 2, spend the slots on the lanes with the strongest verified evidence (`LADDER`,
   `verified_score`); the others wait, they are not closed, and may be resumed or forked later.
 - `goal` is the outcome you want, not a procedure.
 - Method (from earlier fusions, `SKILL_DIR/knowledge/mega/fusion/SKILL.md` §0.1): fusion removes waiting, never
