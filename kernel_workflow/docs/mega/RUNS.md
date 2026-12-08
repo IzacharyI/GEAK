@@ -29,7 +29,7 @@ not noise; the original path is the same 8 kernels.
 
 | id | code | case | start (UTC) | wall | lanes | delivered (target) | launches | fused patch | note |
 |---|---|---|---|---|---|---|---|---|---|
-| moe-v10a | v10 (11143787) | l3_mega_moe_ep8 | 2026-12-08 05:42 | deadline 13 h | r1 4 x 1.5 h, then 3 x 3 h | running | | | first run of v8-v10 code; fusion target 1; expert skills off |
+| moe-v10a | v10 (11143787) | l3_mega_moe_ep8 | 2026-12-08 05:42 | stopped at 0.7 h | r1 4 x 1.5 h | **void** | | | Analyze read LEAN.md/RUNS.md (earlier runs' designs and scores); its roadmap's 4 lanes mirror MoE v9 r1 (D38) |
 
 ## Decisions
 
@@ -60,3 +60,13 @@ and waited. Every run from moe-v10a on gets one, and claims about time, context 
   own roadmap) and gemm1x grepped `knowledge/learned` (gfx950 cards of other workloads). Neither holds this case's
   results; nothing void. The spill directory is shared with the parent session, so a large result-bearing output
   in the parent session could land there: keep such output out of the parent session while a run is live.
+
+**D38 (2026-12-08) moe-v10a is void; runs start from a clean tree.** The ledger's audit found Analyze
+(`tech_lead:analyze`, 05:43) reading `docs/mega/LEAN.md` and `RUNS.md`. LEAN.md held this case's earlier results,
+including the four round-1 designs of MoE v9 with their scores (added in v9's commit, a mistake). The roadmap it
+wrote lays out four lanes that mirror them (1 kernel on target, own GEMM, own P2P with few launches, plus a precision
+lane), and every author read the roadmap first. By the isolation rule the run cannot be scored; it was stopped at
+0.7 h, before any verify. Fix: `scripts/mega_run_tree.sh <commit> <dest>` makes a detached worktree per run without
+RUNS.md and LEAN.md, and the run's `workflow_dir` points there. This also keeps development in the main checkout
+from changing a live run, which reads its role files and knowledge at every agent start. The audit now also flags
+the MegaMoE expert skills and the mega_fusion expert workflow, which carry targets for MegaMoE.

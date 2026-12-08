@@ -11,6 +11,10 @@ output tokens, Bash time, and Bash time in GPU commands (commands that go throug
 the same, summed. From the samples: the share of time the GPUs were held, the share with at least one request waiting,
 and held/waiting time per requester (lane tree, verify or calibration dir), so contention between lanes is measured,
 not guessed.
+
+Isolation audit (--own-root): every tool call that names a result-bearing path outside this run is listed: the
+arch note and packages under /sgl-workspace/mega/, docs/mega/RUNS.md and LEAN.md (results of earlier runs), and any
+other run under mega_runs/. A hit is a lead to read, not a verdict: what was read decides whether the run is void.
 """
 import argparse
 import collections
@@ -60,6 +64,31 @@ def agent_stats(path):
                             st['gpu_s'] += t - t0
                             st['gpu_cmds'] += 1
     return st
+
+
+AUDIT = [r'/sgl-workspace/mega/', r'docs/mega/(RUNS|LEAN)\.md', r'MEGA_ARCH', r'mega_runs/(?!{own})[^/\s]+',
+         r'expert_skills/skills/megamoe', r'expert_workflows/mega_fusion', r'mega_skill_src']
+
+
+def audit(path, own):
+    hits = []
+    pats = [re.compile(p.format(own=re.escape(own))) for p in AUDIT]
+    for line in open(path):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get('type') != 'assistant':
+            continue
+        for b in (d.get('message') or {}).get('content') or []:
+            if isinstance(b, dict) and b.get('type') == 'tool_use':
+                txt = json.dumps(b.get('input') or {})
+                for p in pats:
+                    m = p.search(txt)
+                    if m:
+                        hits.append((d.get('timestamp', ''), b.get('name'), m.group(0), txt[:160]))
+                        break
+    return hits
 
 
 def role_of(label):
@@ -118,6 +147,7 @@ def main():
     ap.add_argument('--samples', default='')
     ap.add_argument('--every', type=float, default=5)
     ap.add_argument('--json', default='')
+    ap.add_argument('--own-root', default='', help="this run's dir name under mega_runs/ (excluded from the audit)")
     a = ap.parse_args()
     agents = []
     for meta in sorted(glob.glob(os.path.join(a.wf, 'agent-*.meta.json'))):
@@ -126,6 +156,7 @@ def main():
         if st['t0'] is None:
             continue
         st.pop('ctx')
+        st['audit'] = audit(meta.replace('.meta.json', '.jsonl'), a.own_root or '\0')
         agents.append(dict(label=label, role=role_of(label), lane=lane_of(label), wall_min=round((st['t1'] - st['t0']) / 60, 1), **st))
     if not agents:
         raise SystemExit('no agent transcripts under ' + a.wf)
@@ -160,6 +191,11 @@ def main():
         print('| requester | held min | waiting min |\n|---|---|---|')
         for k, v in g['by_requester'].items():
             print(f"| {k} | {v['held_min']} | {v['wait_min']} |")
+    hits = [(x['label'],) + h for x in agents for h in x['audit']]
+    out['audit'] = hits
+    print(f"\nIsolation audit: {len(hits)} hit(s)" + ('' if hits else ' (clean)'))
+    for h in hits[:40]:
+        print(f"- {h[0]} {h[1][:19]} {h[2]}: `{h[3]}` in {h[4][:120]}")
     if a.json:
         json.dump(out, open(a.json, 'w'), indent=1)
 
