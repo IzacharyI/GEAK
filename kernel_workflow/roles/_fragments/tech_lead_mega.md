@@ -16,6 +16,9 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   lowest rungs (a new one may start from a stone, `from_rung: <launches>`) rather than tuning a less fused head.
 - `FUSION_TARGET`, when set, is the launches per call per rank the task asks for: mark at least one lane
   `on_target: true` with that as its goal. If none is marked, the controller gives it to the most fused lane.
+- Round 1 may open more, shorter lanes (`SLOTS`, `TURN_S`): give each a structurally different whole design (one
+  on the fusion target). From round 2, spend the slots on the lanes with the strongest verified evidence (`LADDER`,
+  `verified_score`); the others wait, they are not closed, and may be resumed or forked later.
 - `goal` is the outcome you want, not a procedure.
 
 Return `lanes: [{lane_id, parent, from_rung, goal, rewind_to, on_target}]` (at most `SLOTS`; lane ids `[a-z0-9_]`), `close: [ids]`,

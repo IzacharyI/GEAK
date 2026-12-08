@@ -192,17 +192,20 @@ block), usually by fusing its launches. It is a search strategy on the lane's on
 (`MEGA_STRATEGY` in `kernel_lane.js`); Setup, Benchmark, Report and Validate are the lane's own multi-GPU
 phases. Design and evidence: `docs/mega/LEAN.md`.
 
-- **Lanes.** Each round up to `mega_directions` (default 3) deep_engineer lanes run in parallel, each on its own
-  git tree that persists across rounds (continue, open from the baseline or another lane, rewind to a commit).
-  One `whole` lane owns the operator and its full multi-GPU UT; `part` lanes work on one component each on a
-  single GPU and the whole lane pulls their results in. The tech_lead plans; a whole lane cannot be closed
-  before `mega_lane_min_attempts` (default 6).
+- **Lanes.** Each lane is an independent attempt at the whole operator: one deep_engineer on its own git tree that
+  persists across rounds (continue, open from the baseline, another lane or a ladder rung, rewind to a commit).
+  Round 1 opens up to `mega_r1_directions` (4) lanes for `mega_r1_turn_s` (5400 s); later rounds up to
+  `mega_directions` (2) for `mega_turn_s` (10800 s), chosen by verified evidence; the others wait. With
+  `mega_fusion_target` (launches per call per rank) one lane each round has it as its goal. The tech_lead plans;
+  a lane cannot be closed before `mega_lane_min_attempts` (default 6).
 - **Board.** Every agent reads and appends to `EVAL_DIR/board.md`.
 - **Gates in code.** A head its author measured above the best is measured by verify_engineer at once, beside the
   author's next turn (paired A/B, null pairs, launches per case, graph replay, the task's stated rules); `megaGate`
   decides. A positive control runs beside round 1 and must land in its band above every null pair
-  (`megaCalibrated`) before anything is accepted. The best heads are measured again with twice
-  the pairs before the winner is fast-forwarded into the workspace.
+  (`megaCalibrated`) before anything is accepted. Up to three finalists are measured again with twice the pairs
+  by `scripts/mega_ab.py`; the first that holds is installed, and the code exports `final_patch.diff` (empty when
+  none holds) and `final_fused_patch.diff` (the most fused rung that beats the baseline). Report and Validate
+  take those patches as they are.
 - **State.** With `state_dir` the lane registry is written every round; `mega_resume_state=true` continues it.
 - Roles read their normal file plus a short `roles/_fragments/<role>_mega.md`; knowledge under
   `knowledge/mega/` is reference, opened when useful.
@@ -216,7 +219,8 @@ Workflow({ scriptPath: "<WF_DIR>/kernel_workflow.js", args: {
 }})
 ```
 
-Other args: `mega_turn_s` (round window per lane, 10800; an author that returns early continues inside it), `mega_final_reserve_s` (2700), `mega_pairs` (4),
+Other args: `mega_turn_s` (round window per lane, 10800; an author that returns early continues inside it), `mega_r1_directions` (4),
+`mega_r1_turn_s` (5400), `mega_fusion_target`, `mega_final_reserve_s` (2700), `mega_pairs` (4),
 `positive_control` (`{how, expected_pct_lo, expected_pct_hi}`; a device-side delay by default).
 
 ### Deep Research Agent / Research phase (NEW, opt-in)

@@ -2573,6 +2573,10 @@ const MEGA_K = Math.max(1, parseInt(A.mega_directions || 2, 10) || 1);          
 // Investment floor; a deadline_epoch run passes a large budget and lets time end it.
 const MEGA_MIN_ATTEMPTS = Math.max(0, parseInt(A.mega_lane_min_attempts != null ? A.mega_lane_min_attempts : 6, 10) || 0);
 const MEGA_TURN_S = Math.max(600, Number(A.mega_turn_s || 10800));                    // round window: one long session
+// Round 1 is wide and short (v9): several whole designs get tried before the lead narrows to the verified evidence,
+// so a good start is less a draw (MoE: the best design came by a different route in each of three runs, D33).
+const MEGA_K1 = Math.max(1, parseInt(A.mega_r1_directions || 4, 10) || 1);
+const MEGA_TURN1_S = Math.max(600, Number(A.mega_r1_turn_s || 5400));
 const MEGA_RESERVE_S = Math.max(600, Number(A.mega_final_reserve_s || 2700));
 const MEGA_PAIRS = Math.max(4, parseInt(A.mega_pairs || 4, 10) || 4);
 const MEGA_FINAL_TRIES = 3;                                                            // finalists re-measured at most
@@ -2742,9 +2746,10 @@ const MEGA_STRATEGY = {
     return { left };
   },
   plan: async (round, remaining, pre) => {
-    const slots = Math.min(MEGA_K, remaining);
+    const wide = round === 1 && !megaLanes.length, turnS = wide ? MEGA_TURN1_S : MEGA_TURN_S;   // not again on a resume
+    const slots = Math.min(wide ? MEGA_K1 : MEGA_K, remaining);
     const reply = await agentT(roleAgent('tech_lead', 'plan_round', `Round ${round}: assign up to ${slots} lane turns.`, {
-      EVAL_DIR, BOARD: megaBoard(), ROUND: round, SLOTS: slots, LANES: megaTable(), LADDER: megaLadder, TURN_S: MEGA_TURN_S, FUSION_TARGET: MEGA_FUSE,
+      EVAL_DIR, BOARD: megaBoard(), ROUND: round, SLOTS: slots, LANES: megaTable(), LADDER: megaLadder, TURN_S: turnS, FUSION_TARGET: MEGA_FUSE,
       BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score, per_case: megaBest.per_case },
       BASELINE_PER_CASE, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS, LANE_MIN_ATTEMPTS: MEGA_MIN_ATTEMPTS,
       MINUTES_LEFT: Number.isFinite(pre.left) ? Math.round(pre.left / 60) : null, COMMANDMENT, SKILL_DIR: WORKFLOW_DIR,
@@ -2758,7 +2763,7 @@ const MEGA_STRATEGY = {
     const picked = [];
     const take = (l, goal, rewind) => { if (picked.length < slots && l.idle_until !== round && !picked.some((d) => d.lane === l)) {
       l.rewind_to = /^[0-9a-f]{7,40}$/.test(String(rewind || '')) ? rewind : '';
-      picked.push({ id: `r${round}_${l.id}`, lane: l, goal: String(goal || l.next || 'continue'), specialty: 'mega' }); } };
+      picked.push({ id: `r${round}_${l.id}`, lane: l, goal: String(goal || l.next || 'continue'), specialty: 'mega', turn_s: turnS }); } };
     for (const a of (reply && reply.lanes) || []) {
       if (a.on_target && live(a.lane_id)) live(a.lane_id).on_target = true;
       if (live(a.lane_id)) take(live(a.lane_id), a.goal, a.rewind_to);
@@ -2779,21 +2784,21 @@ const MEGA_STRATEGY = {
     }
     return { directions: picked };
   },
-  // Persistence: a lane owns the round window (MEGA_TURN_S); an author that stops early takes another turn from its own
+  // Persistence: a lane owns the round window (d.turn_s); an author that stops early takes another turn from its own
   // notes while 30 min remain, and a quick turn (<10 min) that commits nothing ends it. A head its author measured
   // above the best is verified at once, beside the next turn; the window waits only for the last verify.
   author: async (round, d) => {
-    const l = d.lane;
+    const l = d.lane, TURN = d.turn_s || MEGA_TURN_S;
     const now = () => (DEADLINE_EPOCH ? secondsLeft(`mega-a${round}-${l.id}`) : Infinity);
     const left0 = await now();
     let eng = null, turnLeft = left0, empty = false;
     const checks = [];
     for (let left = left0; ; left = await now()) {
-      const windowS = Math.min(MEGA_TURN_S - (left0 - left), left - MEGA_RESERVE_S);
+      const windowS = Math.min(TURN - (left0 - left), left - MEGA_RESERVE_S);
       if (eng && (!(Number.isFinite(left) && windowS > 1800) || (empty && turnLeft - left < 600))) break;   // see above
       turnLeft = left; const head0 = l.head;
       l.attempts += 1;
-      const turnS = Math.round(Math.max(600, Math.min(MEGA_TURN_S, windowS)));
+      const turnS = Math.round(Math.max(600, Math.min(TURN, windowS)));
       const peers = megaTable().filter((x) => x.lane_id !== l.id && !x.closed);
       eng = await agentT(roleAgent('deep_engineer', 'optimize', `Advance lane ${l.id} only.`, {
         LANE_ID: l.id, PEERS: peers, LANE_TREE: l.tree, LANE_HEAD: l.head, PARENT_TREE: l.parent_tree, PARENT_HEAD: l.parent_head,

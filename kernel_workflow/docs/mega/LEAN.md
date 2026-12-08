@@ -23,9 +23,12 @@ verified beside the next turn) -> registry + state  ->  finalist re-measure -> i
                                       positive control runs beside round 1; nothing is accepted until it passes
 ```
 
-- **Lanes** (`mega_directions`, default 2): each an independent attempt at the whole operator on its own git tree,
+- **Lanes** (round 1: `mega_r1_directions` 4 for `mega_r1_turn_s` 1.5 h; then `mega_directions` 2): each an independent attempt at the whole operator on its own git tree,
   persisting across rounds; continue, open from a lane or the baseline, rewind to a commit. A lane cannot be closed
-  before `mega_lane_min_attempts`. Authors see their peers and may take their code.
+  before `mega_lane_min_attempts`. Authors see their peers and may take their code. Round 1 is wide and short (v9):
+  several whole designs are tried, then the lead keeps the lanes with the strongest verified evidence and the rest
+  wait; a good start is then less a draw (MoE v9 r1: 1 kernel 0.52x, own P2P 3 launches 1.105x, library parts 8
+  launches 1.043x, own GEMM 6 launches 0.806x; r2 kept the 1-kernel and P2P lanes: 1.223x and 1.181x).
 - **Persistence**: a lane owns a 3 h window (`mega_turn_s`); an author that stops early takes another turn from
   its notes while 30 min remain; a quick turn with no new commit ends the window. Time (`deadline_epoch`) ends a run.
 - **Gate** (`megaGate`, code): correctness, the task's stated rules (a precision rule holds when end-to-end error is
@@ -63,9 +66,15 @@ verified beside the next turn) -> registry + state  ->  finalist re-measure -> i
 | lean, 1 whole + 2 part lanes (v2.4) | 1.60-1.66x | 12.7 h | int8 combine; end-to-end error 0.0377 < stock 0.0435 |
 | same (v2.6) | 1.38-1.42x | 12.5 h | first author at 10 min, but two flat stretches: single-run variance |
 | same (v4: whole lanes, no part lanes) | 1.47x | 12.6 h | 4 launches; a 1-launch 0.97x head lost (-> ladder) |
+| v7 (speed floors to the gate; pooled calibration) | **1.52x** | ~12.5 h | 1 launch; two lanes took each other's code and alternated the lead |
+| v7, rerun | 1.42x | | 1 launch: same structure, reproduced lower |
+| v8 (delivery by code; a lane on the fusion target) | 1.39x | | 1 launch |
+| v9 (round 1: 4 lanes x 1.5 h, then 2 x 3 h) | 1.22x at 4.6 h | in progress when the record was lost | 1 launch |
 | bare Claude Code | 1.47-1.52x | 9 h | stopped by itself; 1 launch |
 
-v3 (1.58x) is void: its authors read earlier runs' results. Same-structure variance on MoE is ~0.2x.
+v3 (1.58x) is void: its authors read earlier runs' results. Same-structure variance on MoE is ~0.2x: one kernel at
+1.52 / 1.42 / 1.39x, only once above the bare session. v7-v9 rows come from MEGA_ARCH_V9.html (2026-12-07); their
+run logs and the decision log (D1-D35) were lost with the machine.
 
 ## Evidence (attn TP2 decode block, m64, 8 h, 2026-12-04, same-time rescore, 8 samples each)
 
