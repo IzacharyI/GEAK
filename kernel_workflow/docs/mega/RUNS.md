@@ -11,6 +11,11 @@ This differs from the 2026-11-26 setup the earlier numbers came from (ROCm 7.2.4
 mori f39fa765): absolute times are not comparable, only same-machine ratios. Cases: `kf_vs_cc_ut` package
 (`l3_mega_moe_ep8`, `l3_mega_attn`), unchanged.
 
+Models (checked against the Hugging Face configs, 2026-12-08): `l3_mega_moe_ep8` is exactly the Qwen3-235B-A22B MoE
+layer (hidden 4096, moe_intermediate 1536, 128 experts, top-8). `l3_mega_attn` is a Qwen3-style block (qk-norm, NeoX
+RoPE, GQA, head_dim 128; hidden 4096, 32 q / 4 kv heads) that matches no released model: Qwen3-235B-A22B has 64 q
+heads, Qwen3-30B-A3B hidden 2048, Qwen3-8B 8 kv heads. Closest: Qwen3-235B-A22B attention with half the q heads.
+
 ## Baselines on this machine
 
 | case | small M | target M | large M | correctness | launches |
