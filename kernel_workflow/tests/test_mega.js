@@ -325,8 +325,31 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const efc = ed.calls.find((c) => c.label === 'mega:final a'), ein = ed.calls.find((c) => c.label === 'mega:install a');
   ok(/--base-rev \$\(git -C \/e\/workspace rev-parse HEAD\) --only 'kernel_src\/region\.py,kernel_src'/.test(efc.prompt),
     'the finalist is measured as the base plus its editable-path changes only (dev/ scripts in the lane tree do not count)');
-  ok(/diff --binary HEAD "\$H" -- 'kernel_src\/region\.py' 'kernel_src' \| git -C \/e\/workspace apply --index/.test(ein.prompt) && !/merge -q --ff-only/.test(ein.prompt),
+  ok(/diff --binary HEAD "\$H" -- 'kernel_src\/region\.py' 'kernel_src' > \/e\/install_a\.diff/.test(ein.prompt) && !/merge -q --ff-only/.test(ein.prompt),
     'only the deliverable is installed, so the final patch carries no dev files');
+  {  // The install command runs on real git (moe-v11: `git apply --allow-empty` does not exist before git 2.35; every install failed).
+    const { execSync } = require('child_process');
+    const T = fs.mkdtempSync('/tmp/mega_install_'), sh = (c, cwd) => execSync(c, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+    const G = '-c user.email=t@t -c user.name=t';
+    fs.mkdirSync(`${T}/e/workspace/kernel_src`, { recursive: true });
+    fs.writeFileSync(`${T}/e/workspace/kernel_src/region.py`, 'base\n');
+    sh(`git init -q && git add -A && git ${G} commit -qm base`, `${T}/e/workspace`);
+    sh(`git clone -q ${T}/e/workspace ${T}/t`);
+    fs.writeFileSync(`${T}/t/kernel_src/region.py`, 'fast\n'); fs.writeFileSync(`${T}/t/kernel_src/helper.py`, 'h\n');
+    fs.mkdirSync(`${T}/t/dev`); fs.writeFileSync(`${T}/t/dev/scratch.py`, 'x\n');
+    sh(`git add -A && git ${G} commit -qm cand`, `${T}/t`);
+    const real = (prompt, head) => prompt.match(/```bash\n([\s\S]*?)\n```/)[1].replace(/(\s)\/t(?=\s)/g, `$1${T}/t`)
+      .replace(/\/e\//g, `${T}/e/`).replace(/h1abcdef/g, head).replace(/commit -q --allow-empty/g, `${G} commit -q --allow-empty`);
+    let out = '', err = '';
+    try { out = sh(real(ein.prompt, sh('git rev-parse HEAD', `${T}/t`))); } catch (e) { err = String(e.stderr || e.message); }
+    ok(!err && /^[0-9a-f]{40}$/.test(out.split('\n').pop()) && fs.readFileSync(`${T}/e/workspace/kernel_src/region.py`, 'utf8') === 'fast\n'
+      && fs.existsSync(`${T}/e/workspace/kernel_src/helper.py`) && !fs.existsSync(`${T}/e/workspace/dev`),
+      `the install command works on this machine's git and ships kernel_src only${err ? ` (${err.split('\n')[0]})` : ''}`);
+    sh(`git ${G} commit -q --allow-empty -m same`, `${T}/t`);   // a head with no change in the editable paths: an empty install still succeeds
+    try { err = ''; sh(real(ein.prompt, sh('git rev-parse HEAD', `${T}/t`))); } catch (e) { err = String(e.stderr || e.message); }
+    ok(!err, `an install with no editable-path change succeeds (empty commit)${err ? ` (${err.split('\n')[0]})` : ''}`);
+    fs.rmSync(T, { recursive: true, force: true });
+  }
   const lc = sandbox({ replies: { 'mega:calibrate': CAL, 'mega:verify': () => ({ ...good(), launches: [{ case: 't64', base: '13 kernels', cand: '6 kernels + 1 DtoD memcpy (both ranks)' }] }) } });
   ok(lc.megaGate({ ...good(), launches: [{ case: 't64', base: '8', cand: '9 (+1 memcpy)' }] }, 4).why === 't64: 9 (+1 memcpy) launches',
     'a launch count written as text is still read (first integer) and judged');

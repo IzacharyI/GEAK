@@ -2712,8 +2712,9 @@ async function megaInstall() {
     const g = megaGate(await megaFinal(l, head), 2 * MEGA_PAIRS);
     if (!g.pass) { log(`Mega final: ${l.id} ${head.slice(0, 7)} fails (${g.why}).`); continue; }
     const r = await megaRun(`H=$(git -C ${l.tree} rev-parse --verify ${head}^{commit}) && git -C ${CANONICAL} fetch -q ` +   // authors may
-      `${l.tree} '+refs/heads/*:refs/mega/${l.id}/*' && ` + (megaEditable().length ? `git -C ${CANONICAL} diff --binary HEAD "$H" -- ${megaEditable().map(shq).join(' ')} | ` +   // ship the deliverable only
-      `git -C ${CANONICAL} apply --index --allow-empty && git -C ${CANONICAL} commit -q --allow-empty -m "mega: ${l.id} $H (editable paths)"` : `git -C ${CANONICAL} merge -q --ff-only "$H"`) +
+      `${l.tree} '+refs/heads/*:refs/mega/${l.id}/*' && ` + (megaEditable().length ? `git -C ${CANONICAL} diff --binary HEAD "$H" -- ${megaEditable().map(shq).join(' ')} > ${EVAL_DIR}/install_${l.id}.diff && ` +   // ship the deliverable only
+      `{ [ ! -s ${EVAL_DIR}/install_${l.id}.diff ] || git -C ${CANONICAL} apply --index ${EVAL_DIR}/install_${l.id}.diff; } && ` +   // no `apply --allow-empty`: git < 2.35 lacks it (moe-v11 shipped nothing, D43)
+      `git -C ${CANONICAL} commit -q --allow-empty -m "mega: ${l.id} $H (editable paths)"` : `git -C ${CANONICAL} merge -q --ff-only "$H"`) +
       ` && git -C ${CANONICAL} rev-parse HEAD`, `mega:install ${l.id}`);   // return short shas
     if (!r || !r.ok) { log(`Mega final: installing ${l.id} failed: ${r && r.out}`); continue; }
     cumulative = g.score; bestPerCase = g.per_case; finalWinner = { id: l.id, source: `lane ${l.id}`, geomean: g.score, per_case: g.per_case };
