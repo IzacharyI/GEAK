@@ -115,6 +115,17 @@ the MegaMoE expert skills and the mega_fusion expert workflow, which carry targe
   compile, distributed init inside the lease).
 - The roadmap again sketches one-kernel / expert-GEMM / comm lanes, now without LEAN.md in reach: that split follows
   from the problem, so v10a's contamination probably did little to its lane choice (it stays void by rule).
+- 08:41 UTC (2.7 h in; round 2 since 07:52, lanes a, b, c; d paused after its author wrote "stock levers are
+  exhausted at about 1.02x"). Round-1 gates: d_overlap_stock ea3bb54 **PASS 1.0168x**, 8 launches (stock region,
+  mori IntraNodeLL); c_comm_fused fff044a fail 0.975x, 5 launches; b_expert_gemm 372cbd1 fail 0.918x, 8 launches;
+  a_persistent sent nothing (a882a06, one Triton kernel per rank, work in progress, on target). Ladder: 8 -> d
+  1.017x (beats), 5 -> c 0.975x (does not). Author peak context 177-250K in round 1, **260-306K** in round 2 (still
+  rising mid-turn). Audit: the known 05:58 `wc` hit only, not void.
+- Round-2 GPU (fixed sampler, 43 min): held 89%, >=1 waiting 75%. Held / waiting min: a 16.2 / 8.0, b 5.2 / 20.2,
+  c 16.4 / 15.5. Per request, wait median / max: a 1.2 / 1.9, b 2.8 / 4.8, c 1.2 / 5.2 min; hold median: a 1.3,
+  b 0.8, c 1.9 min. Authors spend 47-68% of their round-2 turn inside GPU commands (wait + run). **GPU use inside
+  leases 21%; 59% of held samples show <5% use.** No lane starves; b waits most because its holds are short and it
+  queues behind a's and c's longer ones.
 
 **D39 (2026-12-08, pending round 2) The 8-GPU measurement is the binding resource.** The starvation half
 was an artifact (above) and the FIFO fix already exists. Still open, decided on round-2 samples (3 lanes, fixed
@@ -122,4 +133,11 @@ sampler): per-lane wait per request and its tail, and GPU use inside leases. Can
 lease cap so one multi-arm script cannot hold the GPUs for long; (2) cheaper measurement that keeps the process
 warm across arms (the resident measurement service, after its concurrent-lane stress test); (3) width back to 2
 only if waits, not idle leases, dominate. The 41% use suggests (2) matters more than (1).
+
+*Round-2 reading (08:41):* contention is real (waiting ~ held for a and c, 4x held for b), but the GPUs are idle
+for most of each lease (21% use). The capacity loss is inside leases, not in lane count, so the next step is
+(2): first split a lease's time into start / import / distributed init / compile / measure (a timing wrapper in
+gpu_lock.sh, no agent change), then keep what is fixed warm. Width stays at 3 until that is measured; (1) waits.
+**D36** (3 lanes): kept for now; the evidence above says the cost of width comes from idle leases, so judge it
+again after warm measurement, not before.
 
