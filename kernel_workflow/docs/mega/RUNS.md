@@ -34,3 +34,29 @@ not noise; the original path is the same 8 kernels.
 ## Decisions
 
 Numbered from D36 (D1-D35 were in the lost log; D30 and D33 are quoted in LEAN.md and the commits).
+
+**D36 (2026-12-08) v10's 3 lanes after round 1 lack evidence; measure before keeping or reverting.** v10 set
+`mega_directions` 3 from a recollection (too few lanes). The evidence on record points the other way: one lane kept
+the 8 GPUs busy more than half the time, and authors spent 50-60% of tool time on GPU measurement (LEAN.md, arch
+note). moe-v10a keeps 3 so the contention can be measured. Revert to 2, or make measurement cheaper first, if in
+round 2 a request waits for the GPU locks more than ~30% of the time or authors' GPU commands are mostly queueing.
+
+**D37 (2026-12-08) Instruments, not guesses.** `scripts/mega_gpu_sampler.py` samples who holds and who waits for
+the GPU locks every 5 s from outside the run (`/proc/locks` plus the gpu_lock.sh processes and their cwd), and
+`scripts/mega_ledger.py` turns the workflow transcripts and the samples into one ledger: per role and lane the
+agent time, model calls, peak context tokens, output tokens and GPU-command time; per requester the GPU time held
+and waited. Every run from moe-v10a on gets one, and claims about time, context or contention cite it.
+
+### moe-v10a observations
+
+- 06:05 UTC (23 min in), ledger: the 4 round-1 authors start at ~44K context tokens (system + role file +
+  fragment + inputs) and reach 78-124K within 3 min of reading (aiter fused_moe, mori, the run's roadmap).
+- Analyze writes a 53 KB prescriptive `roadmap.md` ("Lever 1..6b") that the authors read first. Hypothesis: it
+  costs ~13K tokens per turn and pulls the round-1 lanes toward the same levers, against the aim of structurally
+  different designs. Judge after round 1 from how different the four lanes' designs are.
+- Each deadline read (`secondsLeft`) is an agent call with ~42K context: 6 in the first 10 min. Small but pure
+  overhead.
+- Isolation check: an author read `~/.claude/projects/<session>/tool-results/` (Claude Code's spill file of its
+  own roadmap) and gemm1x grepped `knowledge/learned` (gfx950 cards of other workloads). Neither holds this case's
+  results; nothing void. The spill directory is shared with the parent session, so a large result-bearing output
+  in the parent session could land there: keep such output out of the parent session while a run is live.
