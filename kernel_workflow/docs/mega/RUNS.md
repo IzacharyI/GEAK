@@ -55,6 +55,7 @@ not noise; the original path is the same 8 kernels.
 | moe-v10a | v10 (11143787) | l3_mega_moe_ep8 | 2026-12-08 05:42 | stopped at 0.7 h | r1 4 x 1.5 h | **void** | | | Analyze read LEAN.md/RUNS.md (earlier runs' designs and scores); its roadmap's 4 lanes mirror MoE v9 r1 (D38) |
 | moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | stopped at 3.4 h (D40) | r1 4 x 1.5 h, then 3 (r2 at 0.8 h) | 1.017x verified (d, stock region; not re-measured) | 8 | none | at 2.7 h the old machine's new mega had ~1.29x and bare CC ~1.45x (l3_mega.png); no lane beat stock with its own kernels |
 | cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 1.5 h (stopped itself; 3 h allowed) | 1 session | **1.100x** t64 (1.090 / 1.054 at t32 / t128), mega_ab 8 pairs 8/8, null 0.35%; **1.086x at 40 min** | 5 | n/a | reuse ASM fmoe, fuse topk+quant and the sort stages, mori IntraNodeLL; $183 |
+| moe-v11 | v11 (a6444aea): D41 method + D42 floor lane, clean tree | l3_mega_moe_ep8 | 2026-12-08 11:32 | 3 h (deadline 14:32) | r1 4 x 45 min, then 3 x 45 min; final reserve 30 min | running | | | first 3 h-judged version (D40); task id wa4npbdle, run wf_326304b3-bf2 |
 
 ## Decisions
 
