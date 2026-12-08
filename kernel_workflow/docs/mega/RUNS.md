@@ -55,7 +55,7 @@ not noise; the original path is the same 8 kernels.
 | moe-v10a | v10 (11143787) | l3_mega_moe_ep8 | 2026-12-08 05:42 | stopped at 0.7 h | r1 4 x 1.5 h | **void** | | | Analyze read LEAN.md/RUNS.md (earlier runs' designs and scores); its roadmap's 4 lanes mirror MoE v9 r1 (D38) |
 | moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | stopped at 3.4 h (D40) | r1 4 x 1.5 h, then 3 (r2 at 0.8 h) | 1.017x verified (d, stock region; not re-measured) | 8 | none | at 2.7 h the old machine's new mega had ~1.29x and bare CC ~1.45x (l3_mega.png); no lane beat stock with its own kernels |
 | cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 1.5 h (stopped itself; 3 h allowed) | 1 session | **1.100x** t64 (1.090 / 1.054 at t32 / t128), mega_ab 8 pairs 8/8, null 0.35%; **1.086x at 40 min** | 5 | n/a | reuse ASM fmoe, fuse topk+quant and the sort stages, mori IntraNodeLL; $183 |
-| moe-v11 | v11 (a6444aea): D41 method + D42 floor lane, clean tree | l3_mega_moe_ep8 | 2026-12-08 11:32 | 3 h (deadline 14:32) | r1 4 x 45 min, then 3 x 45 min; final reserve 30 min | running | | | first 3 h-judged version (D40); task id wa4npbdle, run wf_326304b3-bf2 |
+| moe-v11 | v11 (a6444aea): D41 method + D42 floor lane, clean tree | l3_mega_moe_ep8 | 2026-12-08 11:32 | 3.72 h (3 h + 43 min final) | r1 4 x 45 min, then 3 x 45 min | **delivered nothing** (install bug, D43); its winner comm 2250eaf re-measured **1.119x** t64 (1.110 / 1.158 at t32 / t128), 8/8, null 0.4% | 4 | none (bug) | verified best: none at 1 h, 1.0125x at 75 min, 1.0765x at 125 min, 1.118x at 156 min; own dispatch (topk+quant+push), own sort, ASM fmoe, own combine |
 
 ## Decisions
 
@@ -230,3 +230,23 @@ cost.
   failed gate), so the shortest path CC took was never finished by anyone; comm and mega1 reached it from the
   other side with own dispatch/combine. GPU: held 90%, >=1 waiting 71%; per lane waiting 1.3-2.4x its held time.
   Audit unchanged (3 `ls`-only hits from Analyze; not void).
+- 15:50 UTC, end: final A/Bs inside the run held comm 2250eaf at 1.1157x (8/8), mxcd 1.044x, mega1 1.014x (t128
+  0.985x, below floor), yet `final_patch.diff` is empty: every install failed on `git apply --allow-empty`, which
+  git 2.34 does not have (fixed in f3f4ed95 with a real-git test). Independent A/B on the pristine case (same script
+  and settings as cc-ctrl1): correctness pass, t32 1.110x, **t64 1.119x**, t128 1.158x, every pair won, null
+  0.34-0.41%; 4 kernels per rank (dispatch_k, sortt_kernel, ASM fmoe, combine_k). Wall 3.72 h: the 30-min final
+  reserve was short by 43 min (three finalists at ~15 min each).
+
+**D43 (2026-12-08) v11 beats the control at 3 h but not at 1 h; v12 keeps the floor lane, sizes width by
+measurement capacity, and budgets the final.** Same case, same A/B: cc-ctrl1 1.100x / 5 launches (1.086x at
+40 min, stopped itself at 1.5 h); moe-v11 1.119x / 4 launches (t128 1.158x vs 1.054x), but its first verified
+gain came at 75 min and it passed CC only at 156 min; moe-v10b 1.017x at 2.7 h. The lanes' interaction is what
+CC lacks (comm took mega1's sort kernel; mxcd = mega1 + wonce's block order), and it paid at 3 h. What cost the
+first two hours: (1) the floor lane was dropped after its round-1 gate failed (round-2 slots go to verified
+evidence), so CC's 40-minute path was never finished; (2) four lanes plus verifies on one 8-GPU measurement slot:
+authors waited 1.3-2.4x their held time; (3) a 30-min final reserve for up to three 15-min finalists. Changes for
+v12: the floor lane keeps its slot until it has a passing gate; lanes per round = measurement slots (GPUs /
+gpus_per_job) + 1, capped by `mega_directions` (EP8: 2 lanes; TP2: 4 lanes); final reserve = 15 min per finalist
+plus 10. And the install bug made the deliverable empty: no result counts until the delivered patch is
+re-measured.
+
