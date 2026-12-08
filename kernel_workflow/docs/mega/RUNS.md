@@ -30,6 +30,7 @@ not noise; the original path is the same 8 kernels.
 | id | code | case | start (UTC) | wall | lanes | delivered (target) | launches | fused patch | note |
 |---|---|---|---|---|---|---|---|---|---|
 | moe-v10a | v10 (11143787) | l3_mega_moe_ep8 | 2026-12-08 05:42 | stopped at 0.7 h | r1 4 x 1.5 h | **void** | | | Analyze read LEAN.md/RUNS.md (earlier runs' designs and scores); its roadmap's 4 lanes mirror MoE v9 r1 (D38) |
+| moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | deadline 13 h | r1 4 x 1.5 h, then 3 x 3 h | running | | | rerun of v10a from `geak_runs/moe-v10b`; sampler + ledger + audit |
 
 ## Decisions
 
