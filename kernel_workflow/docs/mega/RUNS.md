@@ -57,8 +57,8 @@ not noise; the original path is the same 8 kernels.
 | cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 1.5 h (stopped itself; 3 h allowed) | 1 session | **1.100x** t64 (1.090 / 1.054 at t32 / t128), mega_ab 8 pairs 8/8, null 0.35%; **1.086x at 40 min** | 5 | n/a | reuse ASM fmoe, fuse topk+quant and the sort stages, mori IntraNodeLL; $183 |
 | moe-v11 | v11 (a6444aea): D41 method + D42 floor lane, clean tree | l3_mega_moe_ep8 | 2026-12-08 11:32 | 3.72 h (3 h + 43 min final) | r1 4 x 45 min, then 3 x 45 min | **delivered nothing** (install bug, D43); its winner comm 2250eaf re-measured **1.119x** t64 (1.110 / 1.158 at t32 / t128), 8/8, null 0.4% | 4 | none (bug) | verified best: none at 1 h, 1.0125x at 75 min, 1.0765x at 125 min, 1.118x at 156 min; own dispatch (topk+quant+push), own sort, ASM fmoe, own combine |
 | moe-v12 | v12 (3a237860): width = measurement slots + 1 (EP8: 2), floor lane kept until it holds a gate, install fix | l3_mega_moe_ep8 | 2026-12-08 15:37 | 3 h incl. final (deadline 18:36, default 45-min final reserve) | 2 x 45 min per round | **void** (stopped at 1.1 h) | | | authors read moe-v10b/v11 lane trees and RUNS.md (D45); task ws36tgzz1, run wf_847e35e8-0a3 |
-| cc-attn-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40), GPUs 0-3 | l3_mega_attn (TP2) | 2026-12-08 18:15 | 3 h | 1 session | running | | n/a | concurrent with attn-v12 on disjoint GPUs (D44); final A/B exclusive |
-| attn-v12 | v12 + D45 (99a264d9), sealed tree in the run dir, GPUs 4-7 (2 slots) | l3_mega_attn (TP2) | 2026-12-08 18:16 | 3 h incl. final | width 3 (slots 2 + 1), 45 min turns | running | | | first run on a TP case and on a 4-GPU pool; run wf_74d0d557-eca |
+| cc-attn-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40), GPUs 0-3 | l3_mega_attn (TP2) | 2026-12-08 18:15 | **1.07 h** (stopped itself; 3 h allowed) | 1 session | **1.171x** m64 (1.339 / 1.081 at m8 / m256), mega_ab 8 pairs 8/8, null <=0.95% | 7 (8 at m256) | n/a | Triton qk-norm+RoPE+KV write, own Triton paged attention (80 vs ll4mi 90 us), aiter fused AR+RMSNorm+fp8 at M<=64; $75, 112 turns |
+| attn-v12 | v12 + D45 (99a264d9), sealed tree in the run dir, GPUs 4-7 (2 slots) | l3_mega_attn (TP2) | 2026-12-08 18:16 | 2.3 h (final at 2.1 h; 43 min of 3 h unused, D46) | width 3 (slots 2 + 1), 45 min turns; r4/r5 2-4 min turns | **1.165x** m64 (1.330 / 1.040 at m8 / m256), mega_ab 8 pairs 8/8, null <=1.4%; delivered (343-line patch) | 7 | none (mono1 1-launch 0.58x) | verified 1.124x at 38 min, 1.164x at 76 min, nothing after; audit clean; 6.6 M subagent tokens; run wf_74d0d557-eca |
 
 ## Decisions
 
@@ -281,3 +281,27 @@ GEAK main checkout, the vault or `mega_tasks` (cases are copied into the run dir
 baseline_check,interference,...}`, `cc_runs/20261208_moe_ctrl1`, `geak_runs/*` (moved with `git worktree move`),
 `mega/` and `mega_skill_src/`.
 
+### attn pair observations (cc-attn-ctrl1 vs attn-v12, same case, disjoint GPUs, concurrent; finals exclusive on GPUs 0,1)
+
+- Result: a tie on the target (m64 1.171x vs 1.165x, inside the 1% null spread), m8 tie (1.339 / 1.330); the control
+  is ahead at m256 (1.081 vs 1.040): its own Triton paged attention saves 35-40 us there, GEAK kept ll4mi. Both
+  have 7 launches with the same glue (Triton q/k norm + RoPE + KV write; aiter fused AR + RMSNorm + fp8 quant).
+- Time: GEAK's first verified gain at 38 min (1.124x) and its best at 76 min (1.164x); the control stopped at 64 min
+  claiming 1.18x. GEAK holds a gate by 1.3 h; the control is done by 1.1 h. Nothing GEAK did after 76 min paid.
+- The attention gap: GEAK's attention lane tried Triton (stalled: the compiler waits for the next tile's loads inside
+  the loop; its numbers 97 us vs ll4mi 90), a token-balanced persistent version, then HIP (correct, slower). The
+  control's Triton kernel (one program per seq x kv head x split, page addressing, one block-table read per page,
+  register prefetch of the next page, split 256/512/2048 by M) reached 80 us. Same tools, different kernel shape.
+- Waste: (1) final reserve 45 min for a 9-min final: rounds 4-5 had 17 and 2 min windows, authors ran 1.5-3 min and
+  committed nothing, the run ended with 43 min unused; (2) author turns ran 10-35 min of a 45-min window (the
+  persistence rule needs 30 min left to continue, so a 16-min turn ends the lane's window); (3) mono1 (fusion target)
+  took 39 GPU-min and 3 gates at 0.42-0.58x.
+- Measurement on the 4-GPU pool: locks held 66% of 2.75 h, a request waiting 25%; attn_stream waited 22 min
+  for 15 held. Two slots relieve the queue that one slot had (moe-v11: waiting 1.3-2.4x held).
+
+**D46 (2026-12-08) The final reserve follows the case; no round shorter than 30 min.** Reserve = twice the longest
+gate measurement seen (15-45 min; 45 min before the first gate, or the configured `mega_final_reserve_s`), and a
+round starts only with 30 min beyond it. On attn-v12 that is 18 min, so round 4 (62 min left at 118 min) would have
+been a full 44-min round in place of two empty ones. Next candidates, not yet changed: let an author continue while
+10 min (not 30) of its window remain; and put the control's attention shape on the board as method, not result
+(it is in the fusion skill's spirit: reach parity stage by stage). Commit aa357bfe.
