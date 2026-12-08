@@ -56,6 +56,7 @@ not noise; the original path is the same 8 kernels.
 | moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | stopped at 3.4 h (D40) | r1 4 x 1.5 h, then 3 (r2 at 0.8 h) | 1.017x verified (d, stock region; not re-measured) | 8 | none | at 2.7 h the old machine's new mega had ~1.29x and bare CC ~1.45x (l3_mega.png); no lane beat stock with its own kernels |
 | cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 1.5 h (stopped itself; 3 h allowed) | 1 session | **1.100x** t64 (1.090 / 1.054 at t32 / t128), mega_ab 8 pairs 8/8, null 0.35%; **1.086x at 40 min** | 5 | n/a | reuse ASM fmoe, fuse topk+quant and the sort stages, mori IntraNodeLL; $183 |
 | moe-v11 | v11 (a6444aea): D41 method + D42 floor lane, clean tree | l3_mega_moe_ep8 | 2026-12-08 11:32 | 3.72 h (3 h + 43 min final) | r1 4 x 45 min, then 3 x 45 min | **delivered nothing** (install bug, D43); its winner comm 2250eaf re-measured **1.119x** t64 (1.110 / 1.158 at t32 / t128), 8/8, null 0.4% | 4 | none (bug) | verified best: none at 1 h, 1.0125x at 75 min, 1.0765x at 125 min, 1.118x at 156 min; own dispatch (topk+quant+push), own sort, ASM fmoe, own combine |
+| moe-v12 | v12 (3a237860): width = measurement slots + 1 (EP8: 2), floor lane kept until it holds a gate, install fix | l3_mega_moe_ep8 | 2026-12-08 15:37 | 3 h incl. final (deadline 18:36, default 45-min final reserve) | 2 x 45 min per round | running | | | task ws36tgzz1, run wf_847e35e8-0a3 |
 
 ## Decisions
 
@@ -249,4 +250,11 @@ v12: the floor lane keeps its slot until it has a passing gate; lanes per round 
 gpus_per_job) + 1, capped by `mega_directions` (EP8: 2 lanes; TP2: 4 lanes); final reserve = 15 min per finalist
 plus 10. And the install bug made the deliverable empty: no result counts until the delivered patch is
 re-measured.
+
+**D44 (2026-12-08) Concurrent measurements on disjoint GPUs are usable but noisier; the final stays exclusive.**
+l3_mega_attn (TP2) on GPUs 0-1, six runs idle, then six while GPUs 2-7 ran the same UT in a loop
+(mega_runs/interference): medians moved **-1.2% to -2.3% (faster under load)**, m64's spread rose from 0.41% to
+2.52%. A systematic shift cancels inside an interleaved A/B (same load for both arms) and the gate's null pairs are
+measured under the same load, so lanes on a multi-slot case may measure concurrently; the final re-measure runs when
+the lanes have stopped, i.e. alone, and the control/GEAK comparisons are re-measured alone afterwards.
 
