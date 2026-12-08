@@ -220,3 +220,13 @@ cost.
   of their turn inside GPU commands (wonce waited 28 of 35 min, floor 11 min waiting for 7.5 held). Audit: Analyze
   `ls`-ed the two MegaMoE expert-skill dirs (file names only, no content; same class as v10b's `wc`): not void.
   `git log` only on aiter. Author peak context 124-148K (v10b round 1: 177-250K).
+- 14:07 UTC (2.6 h; round 3 of 45-min turns, deadline 14:32): verified gates by elapsed time (verify dir mtime):
+  floor fail 53 min, wonce 0.992x 59, comm 0.948x 67, **mega1 PASS 1.0125x 74 min (5 launches)**, **comm PASS 1.0765x
+  124 min (6 launches)**, mxcd PASS 1.045x 132 (5), mega1 0.930x 137 (3-launch rung), comm 2250eaf verifying at 147.
+  Ladder: 3 -> mega1 0.930, 5 -> mxcd 1.045, 6 -> comm 1.0765, 8 -> wonce 0.992. Versus cc-ctrl1: CC 1.086x verified
+  at 40 min, v11 1.0125x at 74 min and 1.0765x at 124 min; versus v10b (1.017x at 2.7 h) much better. Lanes did
+  borrow from each other (comm uses mega1's sort kernel; mxcd = mega1 f16e985 + wonce's XCD-aligned block order).
+  The **floor lane was not continued in round 2** (round-2 rule: slots go to lanes with verified evidence; it had a
+  failed gate), so the shortest path CC took was never finished by anyone; comm and mega1 reached it from the
+  other side with own dispatch/combine. GPU: held 90%, >=1 waiting 71%; per lane waiting 1.3-2.4x its held time.
+  Audit unchanged (3 `ls`-only hits from Analyze; not void).
