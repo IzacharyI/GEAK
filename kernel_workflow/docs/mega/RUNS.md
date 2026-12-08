@@ -60,6 +60,7 @@ not noise; the original path is the same 8 kernels.
 | cc-attn-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40), GPUs 0-3 | l3_mega_attn (TP2) | 2026-12-08 18:15 | **1.07 h** (stopped itself; 3 h allowed) | 1 session | **1.171x** m64 (1.339 / 1.081 at m8 / m256), mega_ab 8 pairs 8/8, null <=0.95% | 7 (8 at m256) | n/a | Triton qk-norm+RoPE+KV write, own Triton paged attention (80 vs ll4mi 90 us), aiter fused AR+RMSNorm+fp8 at M<=64; $75, 112 turns |
 | attn-v12 | v12 + D45 (99a264d9), sealed tree in the run dir, GPUs 4-7 (2 slots) | l3_mega_attn (TP2) | 2026-12-08 18:16 | 2.3 h (final at 2.1 h; 43 min of 3 h unused, D46) | width 3 (slots 2 + 1), 45 min turns; r4/r5 2-4 min turns | **1.165x** m64 (1.330 / 1.040 at m8 / m256), mega_ab 8 pairs 8/8, null <=1.4%; delivered (343-line patch) | 7 | none (mono1 1-launch 0.58x) | verified 1.124x at 38 min, 1.164x at 76 min, nothing after; audit clean; 6.6 M subagent tokens; run wf_74d0d557-eca |
 | moe-v13 | v12 + D45-D47 (73c19f12), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:03 | stopped at 0.9 h | width 2 (EP8: 1 slot + 1), 45 min turns | **void**: no gate ran (D48) | | | floor lane 6443db6 at 1.0275x (author, 5 launches) never reached a gate: D46 called Date.now(), which a workflow lacks; run wf_11552793-0c4 |
+| moe-v13b | v12 + D45-D48 (af24778c), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 22:16 | 3 h incl. final | width 2 (EP8: 1 slot + 1), 45 min turns | running | | | rerun of moe-v13; attn runs moved to the vault first; run wf_ecb3efe9-f46 |
 
 ## Decisions
 
