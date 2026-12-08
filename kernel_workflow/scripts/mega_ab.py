@@ -11,7 +11,8 @@ It checks out the candidate head into a scratch clone (with --base-rev/--only: t
 under the editable paths, i.e. exactly the deliverable; other changed files are listed, not measured), runs the correctness command there (exit code 0 = pass),
 then alternates base/cand performance runs in ABBA order plus base/base null pairs, parses every timing line of
 the UT's own output with --regex (default: the region UT's 'Perf: <ms> ms (<case>)'), and prints one JSON line
-followed by 'SUM <n>', a checksum of that line the lane recomputes, so a transcription can not alter a number.
+followed by 'SUM <n>', a checksum of that line the lane recomputes, so a transcription can not alter a number;
+--out keeps both lines in a file, which the lane rereads when a transcription fails the checksum.
 """
 import argparse
 import json
@@ -47,6 +48,7 @@ def main():
     ap.add_argument('--timeout', type=int, default=1800)
     ap.add_argument('--base-rev', default='', help='commit the candidate grew from (the canonical tree head)')
     ap.add_argument('--only', default='', help='comma pathspecs of the deliverable (editable files); the rest stays at --base-rev')
+    ap.add_argument('--out', default='', help='also write the two result lines here, so a misread can be reread instead of re-measured')
     a = ap.parse_args()
     base = os.getcwd()
     rx = re.compile(a.regex, re.M)
@@ -91,8 +93,11 @@ def main():
                 if case in x[1]:
                     res['null_pairs'].append({'case': case, 'a_ms': v, 'b_ms': x[1][case], 'pair': i})
     line = json.dumps(res, ensure_ascii=True, separators=(',', ':'))
-    print(line)
-    print('SUM %d' % (sum(ord(c) for c in line) % 1000000007))
+    text = '%s\nSUM %d\n' % (line, sum(ord(c) for c in line) % 1000000007)
+    if a.out:
+        with open(a.out, 'w') as f:
+            f.write(text)
+    sys.stdout.write(text)
     return 0
 
 

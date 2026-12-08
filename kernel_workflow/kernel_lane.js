@@ -2575,6 +2575,7 @@ const MEGA_MIN_ATTEMPTS = Math.max(0, parseInt(A.mega_lane_min_attempts != null 
 const MEGA_TURN_S = Math.max(600, Number(A.mega_turn_s || 10800));                    // round window: one long session
 const MEGA_RESERVE_S = Math.max(600, Number(A.mega_final_reserve_s || 2700));
 const MEGA_PAIRS = Math.max(4, parseInt(A.mega_pairs || 4, 10) || 4);
+const MEGA_FINAL_TRIES = 3;                                                            // finalists re-measured at most
 const MEGA_CONTROL = A.positive_control && typeof A.positive_control === 'object' ? A.positive_control
   : { how: 'a calibrated device-side delay inside the measured span on every rank', expected_pct_lo: -9, expected_pct_hi: -4 };
 let stopReason = null, megaLanes = [], megaBest = null, megaLadder = {};   // ladder: launches -> best valid {lane, head, score, beats}   // lane: {id, parent*, tree, head, attempts, author_score, sent, score, verified_head, note, next, closed, ...}
@@ -2587,8 +2588,11 @@ const megaLaunch = (x) => megaNum((String(x ?? '').match(/\d+/) || [])[0]);   //
 const megaEditable = () => [...new Set(((analysis && analysis.modifiable_files) || []).map((x) => String(x).split(/\s/)[0].split('*')[0].replace(/\/+$/, ''))
   .filter((x) => x && !/^\.*$/.test(x) && !x.startsWith('/') && !x.includes('..')))];
 const megaMedian = (v) => { const s = [...v].sort((a, b) => a - b), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null; };
-const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, author_score, score, launches, closed, note, next }) =>
-  ({ lane_id: id, parent, tree, head, attempts, author_score, verified_score: score, launches, closed: !!closed, note, next }));
+const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, author_score, score, launches, closed, on_target, note, next }) =>
+  ({ lane_id: id, parent, tree, head, attempts, author_score, verified_score: score, launches, closed: !!closed, on_target: !!on_target, note, next }));
+// The task's fusion target (launches per call per rank, e.g. 1): one lane each round has it as its goal. MoE: 3 rounds
+// passed before anyone tried 1 kernel, 10 h in (D30); the best design came from a different route in each of 3 runs (D33).
+const MEGA_FUSE = megaNum(A.mega_fusion_target);
 const megaFrontier = () => Math.min(Infinity, ...Object.keys(megaLadder).map(Number));   // fewest launches with a verified stone
 
 // Noise for gate and calibration: 3x the median null deviation; one odd 8-rank run (MoE 2026-12: 54%, 8.2%) decides nothing.
@@ -2627,7 +2631,7 @@ function megaGate(ver, pairsNeeded) {
 }
 
 const MEGA_PLAN_SCHEMA = obj({ lanes: { type: 'array', items: obj({ lane_id: STR, parent: STR, from_rung: NUM_N, goal: STR,
-  rewind_to: STR }, ['lane_id', 'goal']) }, close: STRS, stop: BOOL, reasoning: STR }, ['lanes']);
+  rewind_to: STR, on_target: BOOL }, ['lane_id', 'goal']) }, close: STRS, stop: BOOL, reasoning: STR }, ['lanes']);
 const MEGA_AUTHOR_SCHEMA = obj({ lane_id: STR, tree: STR, head: STR, correctness: STR, author_score: NUM_N,
   per_case: ROWS, launches: NUM_N, note: STR, next: STR }, ['lane_id', 'tree', 'head', 'correctness']);
 const MEGA_VERIFY_SCHEMA = obj({ correctness: STR, constraints: STR, pairs: ROWS, null_pairs: ROWS, launches: ROWS,
@@ -2657,19 +2661,59 @@ function megaVerify(lane, head, outDir, pairs, label) {
 // The finalist's numbers come from a fixed script running the task's own UT in one lease (scripts/mega_ab.py), not an
 // agent's report; a checksum guards the transcription; rules and launches passed at verify. No plain commands: verify.
 const shq = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
+const megaSum = (out) => { const [j, s] = String(out || '').trim().split('\n').slice(-2);
+  try { return j && Number(String(s).split(' ')[1]) === [...j].reduce((a, c) => (a + c.charCodeAt(0)) % 1000000007, 0) ? { ...JSON.parse(j), constraints: 'pass' } : null; } catch (e) { return null; } };
 async function megaFinal(l, head, out = `${EVAL_DIR}/final/${l.id}_${head.slice(0, 7)}`) {
   if (!(bench && bench.ab_perf_cmd)) return megaVerify(l, head, out, 2 * MEGA_PAIRS, `mega:final ${l.id}`);
-  const r = await megaRun(`cd ${EVAL_DIR}/baseline && GEAK_GPU_RUN_TIMEOUT=7200 bash ${WORKFLOW_DIR}/scripts/gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/` +
-    `scripts/mega_ab.py --cand-tree ${l.tree} --cand-head ${head} --perf ${shq(bench.ab_perf_cmd)} --correct ${shq(bench.ab_correct_cmd || '')} --pairs ${2 * MEGA_PAIRS} --scratch ${out}/ab` +
+  let r = await megaRun(`mkdir -p ${out} && cd ${EVAL_DIR}/baseline && GEAK_GPU_RUN_TIMEOUT=7200 bash ${WORKFLOW_DIR}/scripts/gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/` +
+    `scripts/mega_ab.py --cand-tree ${l.tree} --cand-head ${head} --perf ${shq(bench.ab_perf_cmd)} --correct ${shq(bench.ab_correct_cmd || '')} --pairs ${2 * MEGA_PAIRS} --scratch ${out}/ab --out ${out}/ab_result.txt` +
     (megaEditable().length ? ` --base-rev $(git -C ${CANONICAL} rev-parse HEAD) --only ${shq(megaEditable().join(','))}` : ''), `mega:final ${l.id}`);
-  const [j, s] = String(r && r.out || '').trim().split('\n').slice(-2);
-  return j && Number(String(s).split(' ')[1]) === [...j].reduce((a, c) => (a + c.charCodeAt(0)) % 1000000007, 0) ? { ...JSON.parse(j), constraints: 'pass' } : null;
+  for (let i = 0; ; i++) {   // a misread is reread from the file, never re-measured: a 1.40x was lost to a retyped number (D30)
+    const got = megaSum(r && r.out);
+    if (got || i === 2) return got;
+    r = await megaRun(`cat ${out}/ab_result.txt`, `mega:reread ${l.id}`);
+  }
 }
+// The delivered patch is the code's (D30): root..HEAD of the workspace after the install, empty when nothing was
+// installed. It is written again after Report, so no agent picks, edits or replaces what ships.
+const megaExport = () => megaRun(finalWinner ? `cd ${CANONICAL} && git --no-pager diff --binary "$(git rev-list --max-parents=0 HEAD)..HEAD" > ${EVAL_DIR}/final_patch.diff`
+  : `: > ${EVAL_DIR}/final_patch.diff`, 'mega:patch');
 // One small agent turn that does exactly one command (state file I/O, installing the winner).
 const megaRun = (cmd, label) => agentT(`Run EXACTLY this and nothing else:\n\`\`\`bash\n${cmd}\n\`\`\`\n` +
   'Return {"ok": true, "out": "<stdout>"} if it exits 0, else {"ok": false, "out": "<output>"}.',
 { phase: 'Optimize', label, effort: 'low', schema: obj({ ok: BOOL, out: STR }, ['ok']) });
 
+// Finalist: the best verified heads are measured again with twice the pairs; the first that passes the same gate
+// is installed into CANONICAL, and the lane's own Report and Validate run on it.
+async function megaInstall() {
+  if (!(await megaCalOk())) { cumulative = 1.0; finalWinner = null; log('Mega final: calibration failed; nothing installed.'); return null; }
+  // Delivery: the fastest verified head is installed; the most fused rung that beats the baseline, if another head,
+  // ships beside it as final_fused_patch.diff (measured by the same fixed script first, against the same base).
+  const rungs = Object.entries(megaLadder).map(([n, r]) => ({ ...r, n: +n, l: megaLanes.find((x) => x.id === r.lane) })).filter((r) => r.beats && r.l)
+    .sort((a, b) => a.n - b.n || b.score - a.score);
+  const fast = megaLanes.filter((x) => x.score).sort((a, b) => b.score - a.score).map((x) => ({ l: x, head: x.verified_head, score: x.score }));
+  const fu = rungs[0], ed = megaEditable().map(shq).join(' ');
+  if (fu && !(fast[0] && fast[0].head === fu.head)) {
+    const g = megaGate(await megaFinal(fu.l, fu.head), 2 * MEGA_PAIRS);
+    const w = g.pass && await megaRun(`git -C ${fu.l.tree} diff --binary $(git -C ${CANONICAL} rev-parse HEAD) ${fu.head}${ed ? ` -- ${ed}` : ''} > ${EVAL_DIR}/final_fused_patch.diff`, 'mega:fused');
+    log(`Mega final: most fused ${fu.l.id} ${fu.head.slice(0, 7)} (${fu.n} launches) ${w && w.ok ? `holds at ${g.score.toFixed(4)}x; ${EVAL_DIR}/final_fused_patch.diff` : `not shipped (${g.why || 'patch'})`}.`);
+  }
+  const cands = [...fast, ...rungs].filter((c, i, a) => a.findIndex((d) => d.head === c.head) === i);
+  for (const { l, head } of cands.slice(0, MEGA_FINAL_TRIES)) {
+    const g = megaGate(await megaFinal(l, head), 2 * MEGA_PAIRS);
+    if (!g.pass) { log(`Mega final: ${l.id} ${head.slice(0, 7)} fails (${g.why}).`); continue; }
+    const r = await megaRun(`H=$(git -C ${l.tree} rev-parse --verify ${head}^{commit}) && git -C ${CANONICAL} fetch -q ` +   // authors may
+      `${l.tree} '+refs/heads/*:refs/mega/${l.id}/*' && ` + (megaEditable().length ? `git -C ${CANONICAL} diff --binary HEAD "$H" -- ${megaEditable().map(shq).join(' ')} | ` +   // ship the deliverable only
+      `git -C ${CANONICAL} apply --index --allow-empty && git -C ${CANONICAL} commit -q --allow-empty -m "mega: ${l.id} $H (editable paths)"` : `git -C ${CANONICAL} merge -q --ff-only "$H"`) +
+      ` && git -C ${CANONICAL} rev-parse HEAD`, `mega:install ${l.id}`);   // return short shas
+    if (!r || !r.ok) { log(`Mega final: installing ${l.id} failed: ${r && r.out}`); continue; }
+    cumulative = g.score; bestPerCase = g.per_case; finalWinner = { id: l.id, source: `lane ${l.id}`, geomean: g.score, per_case: g.per_case };
+    log(`Mega final: ${l.id} ${head.slice(0, 7)} holds at ${g.score.toFixed(4)}x; installed. Ladder: ${JSON.stringify(megaLadder)}. Fastest: ${fast[0] ? fast[0].score : '-'}x.`);
+    return null;
+  }
+  cumulative = 1.0; finalWinner = null; log('Mega final: no lane holds against the frozen baseline; the patch is empty.');
+  return null;
+}
 const MEGA_STRATEGY = {
   beforeRound: async (round) => {
     if (round === 1 && STATE_DIR && String(A.mega_resume_state) === 'true') {
@@ -2700,7 +2744,7 @@ const MEGA_STRATEGY = {
   plan: async (round, remaining, pre) => {
     const slots = Math.min(MEGA_K, remaining);
     const reply = await agentT(roleAgent('tech_lead', 'plan_round', `Round ${round}: assign up to ${slots} lane turns.`, {
-      EVAL_DIR, BOARD: megaBoard(), ROUND: round, SLOTS: slots, LANES: megaTable(), LADDER: megaLadder, TURN_S: MEGA_TURN_S,
+      EVAL_DIR, BOARD: megaBoard(), ROUND: round, SLOTS: slots, LANES: megaTable(), LADDER: megaLadder, TURN_S: MEGA_TURN_S, FUSION_TARGET: MEGA_FUSE,
       BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score, per_case: megaBest.per_case },
       BASELINE_PER_CASE, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS, LANE_MIN_ATTEMPTS: MEGA_MIN_ATTEMPTS,
       MINUTES_LEFT: Number.isFinite(pre.left) ? Math.round(pre.left / 60) : null, COMMANDMENT, SKILL_DIR: WORKFLOW_DIR,
@@ -2716,17 +2760,23 @@ const MEGA_STRATEGY = {
       l.rewind_to = /^[0-9a-f]{7,40}$/.test(String(rewind || '')) ? rewind : '';
       picked.push({ id: `r${round}_${l.id}`, lane: l, goal: String(goal || l.next || 'continue'), specialty: 'mega' }); } };
     for (const a of (reply && reply.lanes) || []) {
+      if (a.on_target && live(a.lane_id)) live(a.lane_id).on_target = true;
       if (live(a.lane_id)) take(live(a.lane_id), a.goal, a.rewind_to);
       else if (/^[a-z0-9_]{1,40}$/.test(String(a.lane_id || '')) && !megaLanes.some((l) => l.id === a.lane_id)) {
         const r = megaLadder[a.from_rung], p = megaLanes.find((l) => l.id === (r ? r.lane : a.parent) && l.head);   // from a rung's stone
         const lane = { id: a.lane_id, parent: p ? p.id : 'baseline', parent_tree: p ? p.tree : CANONICAL,
-          parent_head: p ? (r ? r.head : p.head) : '', tree: `${EVAL_DIR}/lanes/${a.lane_id}`, head: '', attempts: 0, score: null };
+          parent_head: p ? (r ? r.head : p.head) : '', tree: `${EVAL_DIR}/lanes/${a.lane_id}`, head: '', attempts: 0, score: null, on_target: !!a.on_target };
         if (picked.length < slots) { megaLanes.push(lane); take(lane, a.goal); }
       }
     }
     for (const l of megaLanes) if (!l.closed && l.attempts < MEGA_MIN_ATTEMPTS) take(l, l.next);   // floor keeps its slot
     if (!picked.length && megaLanes.some((l) => !l.closed && l.idle_until === round)) return { skip: true };
     if (!picked.length) { stopReason = (reply && reply.reasoning) || 'no lane planned'; return { stop: true }; }
+    if (MEGA_FUSE && !picked.some((d) => d.lane.on_target)) {   // the most fused picked lane takes the fusion target
+      const d = [...picked].sort((a, b) => (a.lane.launches || 1e9) - (b.lane.launches || 1e9))[0];
+      d.lane.on_target = true; d.goal = `the task's fusion target: ${MEGA_FUSE} launch(es) per call per rank, then faster than the baseline. ${d.goal}`;
+      log(`Mega r${round}: no lane was on the fusion target (${MEGA_FUSE}); ${d.lane.id} takes it.`);
+    }
     return { directions: picked };
   },
   // Persistence: a lane owns the round window (MEGA_TURN_S); an author that stops early takes another turn from its own
@@ -2749,6 +2799,7 @@ const MEGA_STRATEGY = {
         LANE_ID: l.id, PEERS: peers, LANE_TREE: l.tree, LANE_HEAD: l.head, PARENT_TREE: l.parent_tree, PARENT_HEAD: l.parent_head,
         REWIND_TO: l.rewind_to || '', GOAL: d.goal, LAST_NOTE: l.note || '', BOARD: megaBoard(), TURN_S: turnS,
         BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score }, LADDER: megaLadder, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS,
+        ...(MEGA_FUSE ? { FUSION_TARGET: MEGA_FUSE, ON_TARGET: !!l.on_target } : {}),
         GPU_ID: megaGpus(), GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob),
         SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, BASELINE_PER_CASE, OUTPUT_DIR: `${EVAL_DIR}/round_${round}/${l.id}`, codebase_context: `${EVAL_DIR}/codebase_context.md`,
       }), { phase: 'Optimize', label: `mega:author r${round} ${l.id}`, schema: MEGA_AUTHOR_SCHEMA,
@@ -2792,37 +2843,7 @@ const MEGA_STRATEGY = {
     return '';
   },
   stop: () => megaLanes.length > 0 && megaLanes.every((l) => l.closed),
-  // Finalist: the best verified heads are measured again with twice the pairs; the first that passes the
-  // same gate is fast-forwarded into CANONICAL, and the lane's own Report and Validate run on it.
-  afterLoop: async () => {
-    if (!(await megaCalOk())) { cumulative = 1.0; finalWinner = null; log('Mega final: calibration failed; nothing installed.'); return null; }
-    // Delivery: the fastest verified head is installed; the most fused rung that beats the baseline, if another head,
-    // ships beside it as final_fused_patch.diff (measured by the same fixed script first, against the same base).
-    const rungs = Object.entries(megaLadder).map(([n, r]) => ({ ...r, n: +n, l: megaLanes.find((x) => x.id === r.lane) })).filter((r) => r.beats && r.l)
-      .sort((a, b) => a.n - b.n || b.score - a.score);
-    const fast = megaLanes.filter((x) => x.score).sort((a, b) => b.score - a.score).map((x) => ({ l: x, head: x.verified_head, score: x.score }));
-    const fu = rungs[0], ed = megaEditable().map(shq).join(' ');
-    if (fu && !(fast[0] && fast[0].head === fu.head)) {
-      const g = megaGate(await megaFinal(fu.l, fu.head), 2 * MEGA_PAIRS);
-      const w = g.pass && await megaRun(`git -C ${fu.l.tree} diff --binary $(git -C ${CANONICAL} rev-parse HEAD) ${fu.head}${ed ? ` -- ${ed}` : ''} > ${EVAL_DIR}/final_fused_patch.diff`, 'mega:fused');
-      log(`Mega final: most fused ${fu.l.id} ${fu.head.slice(0, 7)} (${fu.n} launches) ${w && w.ok ? `holds at ${g.score.toFixed(4)}x; ${EVAL_DIR}/final_fused_patch.diff` : `not shipped (${g.why || 'patch'})`}.`);
-    }
-    const cands = [...fast, ...rungs].filter((c, i, a) => a.findIndex((d) => d.head === c.head) === i);
-    for (const { l, head } of cands.slice(0, 2)) {
-      const g = megaGate(await megaFinal(l, head), 2 * MEGA_PAIRS);
-      if (!g.pass) { log(`Mega final: ${l.id} ${head.slice(0, 7)} fails (${g.why}).`); continue; }
-      const r = await megaRun(`H=$(git -C ${l.tree} rev-parse --verify ${head}^{commit}) && git -C ${CANONICAL} fetch -q ` +   // authors may
-        `${l.tree} '+refs/heads/*:refs/mega/${l.id}/*' && ` + (megaEditable().length ? `git -C ${CANONICAL} diff --binary HEAD "$H" -- ${megaEditable().map(shq).join(' ')} | ` +   // ship the deliverable only
-        `git -C ${CANONICAL} apply --index --allow-empty && git -C ${CANONICAL} commit -q --allow-empty -m "mega: ${l.id} $H (editable paths)"` : `git -C ${CANONICAL} merge -q --ff-only "$H"`) +
-        ` && git -C ${CANONICAL} rev-parse HEAD`, `mega:install ${l.id}`);   // return short shas
-      if (!r || !r.ok) { log(`Mega final: installing ${l.id} failed: ${r && r.out}`); continue; }
-      cumulative = g.score; bestPerCase = g.per_case; finalWinner = { id: l.id, source: `lane ${l.id}`, geomean: g.score, per_case: g.per_case };
-      log(`Mega final: ${l.id} ${head.slice(0, 7)} holds at ${g.score.toFixed(4)}x; installed. Ladder: ${JSON.stringify(megaLadder)}. Fastest: ${fast[0] ? fast[0].score : '-'}x.`);
-      return null;
-    }
-    cumulative = 1.0; finalWinner = null; log('Mega final: no lane holds against the frozen baseline.');
-    return null;
-  },
+  afterLoop: async () => { await megaInstall(); await megaExport(); return null; },
 };
 
 // ===========================================================================
@@ -4359,8 +4380,11 @@ if (STRATEGY) {
 // PHASE: Final report (TechLead)
 // ===========================================================================
 phase('Report');
+const MEGA_PATCH_NOTE = ' mode=mega: the delivered patches are the code\'s: EVAL_DIR/final_patch.diff (empty when no head held at the ' +
+  'final re-measure; the baseline is then delivered) and EVAL_DIR/final_fused_patch.diff if present. Take them as they are: never ' +
+  'write, edit or regenerate them, and never deliver another lane head or version.';
 const report = await agentT(
-  roleAgent('tech_lead', 'report', 'Write the final report and the cumulative final patch.' +
+  roleAgent('tech_lead', 'report', (MEGA ? 'Write the final report.' + MEGA_PATCH_NOTE : 'Write the final report and the cumulative final patch.') +
     (UT_MR ? ' Multi-GPU job: copy each case\'s per-rank baseline times and alignment from ' +
       'BASELINE_PER_CASE (rank_ms, alignment) into its per_case row (baseline_rank_ms, alignment) when ' +
       'they are there; a case with only the merged time keeps it.' : ''), {
@@ -4371,15 +4395,18 @@ const report = await agentT(
   }),
   { phase: 'Report', label: 'tech_lead:report', schema: UT_MR ? REPORT_SCHEMA_MR : REPORT_SCHEMA });
 
+if (MEGA) await megaExport();   // what ships is the code's export, whatever Report wrote
+const FINAL_PATCH = MEGA || !report ? `${EVAL_DIR}/final_patch.diff` : report.final_patch;
+
 // ===========================================================================
 // PHASE: Director validation + arbitration
 // ===========================================================================
 phase('Validate');
 const validation = await agentT(
-  roleAgent('director', 'validate', 'Independently validate the final patch vs the TRUE baseline.', {
+  roleAgent('director', 'validate', 'Independently validate the final patch vs the TRUE baseline.' + (MEGA ? MEGA_PATCH_NOTE : ''), {
     KERNEL_PATH_ORIG, EVAL_DIR, WORKSPACE: CANONICAL, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL,
     APPLY_TO_ORIGINAL, COMMANDMENT, FROZEN_ORACLE: FROZEN_ORACLE ? 'true' : 'false',
-    FINAL_PATCH: report ? report.final_patch : `${EVAL_DIR}/final_patch.diff`,
+    FINAL_PATCH,
     TECH_LEAD_REPORTED_GEOMEAN: report ? report.final_speedup_geomean : cumulative,
     ...(HAS_WORKLOAD && report && report.final_speedup_weighted != null
         ? { TECH_LEAD_REPORTED_WEIGHTED: report.final_speedup_weighted } : {}),
@@ -4525,7 +4552,7 @@ Return {"filed": <the "citations" number the command printed, or 0>}.`,
 let kb_written = null;
 if (KB_WRITE_OK && GFX && Number.isFinite(finalPrimary) && finalPrimary > 1.0) {
   const kernelClass = (analysis && analysis.kernel_type) || 'unknown';
-  const finalPatch = report ? report.final_patch : `${EVAL_DIR}/final_patch.diff`;
+  const finalPatch = FINAL_PATCH;
   const reportPath = report && report.report_path ? report.report_path : `${EVAL_DIR}/tech_lead_report.md`;
   // What the store cannot infer from a diff but needs to curate this entry later. `direction` is the
   // IDEA, and only a warm start supplies a real one: a round title is free-form per run, so kebabbing
@@ -4629,7 +4656,7 @@ return {
   budget_used: dispatched,
   budget_total: BUDGET,
   report_path: report ? report.report_path : `${EVAL_DIR}/tech_lead_report.md`,
-  final_patch: report ? report.final_patch : `${EVAL_DIR}/final_patch.diff`,
+  final_patch: FINAL_PATCH,
   // null when the step was off, or the run earned nothing worth a card.
   // Which condition actually ended the loop. RECORDED, not inferred: on the previous campaign this
   // existed only in the driver's return value, which the caller sees after ALL its kernels finish —

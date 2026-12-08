@@ -41,6 +41,14 @@ verified beside the next turn) -> registry + state  ->  finalist re-measure -> i
   stone (`from_rung`). Why: on MoE (v4, 2026-12-03) a one-kernel head reached 0.97x at 2.65 h and was never
   recorded; on attn (v5b, 2026-12-04) delivering only the most fused rung shipped 1 launch at 1.12x while a
   6-launch head held 1.20x.
+- **Delivery is the code's** (v8): up to three finalists are re-measured by `mega_ab.py`; a transcription that fails
+  the checksum is reread from the script's result file, never re-measured. The code exports `final_patch.diff`
+  (root..HEAD after the install, empty when nothing holds) and writes it again after Report; Report and the director
+  take it as it is. Why: on a MoE replay a 1.40x was lost when an agent retyped a number, and when no finalist held,
+  the report delivered a lane head itself (D30).
+- **Fusion target** (v8, `mega_fusion_target`, launches per call per rank): one lane each round has it as its goal;
+  the lead marks it (`on_target`), else the most fused picked lane takes it. Why: on the MoE replay nobody tried one
+  kernel for 3 rounds (10 h, D30), and the best design came by a different route in each of three runs (D33).
 - **The deliverable** is the head's diff under the editable paths (Analyze's `modifiable_files`). Rules, the
   finalist measurement and the install all use it; dev scripts elsewhere in a lane tree are noted, not shipped.
 - **Lead** (tech_lead): keeps lanes different, worth their GPU time, and on the lowest rungs; no procedure.

@@ -14,7 +14,9 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   Two results are delivered: the fastest verified head, and the most fused rung that beats the baseline. Progress
   is going down the ladder to the task's fusion target while beating the baseline: keep at least one lane on the
   lowest rungs (a new one may start from a stone, `from_rung: <launches>`) rather than tuning a less fused head.
+- `FUSION_TARGET`, when set, is the launches per call per rank the task asks for: mark at least one lane
+  `on_target: true` with that as its goal. If none is marked, the controller gives it to the most fused lane.
 - `goal` is the outcome you want, not a procedure.
 
-Return `lanes: [{lane_id, parent, from_rung, goal, rewind_to}]` (at most `SLOTS`; lane ids `[a-z0-9_]`), `close: [ids]`,
+Return `lanes: [{lane_id, parent, from_rung, goal, rewind_to, on_target}]` (at most `SLOTS`; lane ids `[a-z0-9_]`), `close: [ids]`,
 `stop` (only when no lane can win and no new idea is left) and `reasoning` (two sentences).

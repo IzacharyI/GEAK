@@ -247,6 +247,47 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   await badsum.MEGA_STRATEGY.afterLoop();
   ok(badsum.state().finalWinner === null, 'a transcription that fails the checksum installs nothing');
 
+  console.log('# v8: delivery decided by code end to end');
+  const tries = sandbox({ bench: { ab_perf_cmd: 'p' }, replies: { 'mega:calibrate': CAL, 'mega:final c': { ok: true, out: `${abj}\nSUM ${sum}` },
+    'mega:final': { ok: true, out: 'garbled' }, 'mega:install': { ok: true, out: 'x' }, 'mega:patch': { ok: true, out: '' } } });
+  tries.lanes().push({ id: 'a', tree: '/a', verified_head: 'ha', score: 1.4 }, { id: 'b', tree: '/b', verified_head: 'hb', score: 1.3 },
+    { id: 'c', tree: '/c', verified_head: 'hc', score: 1.2 });
+  await tries.MEGA_STRATEGY.beforeRound(1); await tries.MEGA_STRATEGY.afterLoop();
+  ok(tries.state().finalWinner && tries.state().finalWinner.id === 'c', 'up to three finalists are re-measured before the baseline is delivered');
+  ok(tries.calls.filter((c) => c.label === 'mega:reread a').length === 2 && tries.calls.filter((c) => c.label === 'mega:final a').length === 1,
+    'a misread result is reread from its file (twice), never re-measured');
+  const rr = sandbox({ bench: { ab_perf_cmd: 'p' }, replies: { 'mega:calibrate': CAL, 'mega:final': { ok: true, out: `${abj.replace('150', '140')}\nSUM ${sum}` },
+    'mega:reread': { ok: true, out: `${abj}\nSUM ${sum}\n` }, 'mega:install': { ok: true, out: 'x' }, 'mega:patch': { ok: true, out: '' } } });
+  rr.lanes().push({ id: 'a', tree: '/t', verified_head: 'h1abcdef', score: 1.35 });
+  await rr.MEGA_STRATEGY.beforeRound(1); await rr.MEGA_STRATEGY.afterLoop();
+  ok(rr.state().finalWinner && Math.abs(rr.state().cumulative - 208 / 150) < 1e-9 && /--out \/e\/final\/a_h1abcde\/ab_result\.txt/.test(rr.calls.find((c) => c.label === 'mega:final a').prompt),
+    'a retyped number fails the checksum and the file is read again (MoE replay, 1.40x lost to a transcription, D30)');
+  const px = (t) => (t.calls.find((c) => c.label === 'mega:patch') || {}).prompt || '';
+  ok(/git --no-pager diff --binary "\$\(git rev-list --max-parents=0 HEAD\)\.\.HEAD" > \/e\/final_patch\.diff/.test(px(rr)), 'the installed head\'s patch is exported by code');
+  const emp = sandbox({ replies: { 'mega:calibrate': CAL, 'mega:final': null, 'mega:patch': { ok: true, out: '' } } });
+  emp.lanes().push({ id: 'a', tree: '/t', verified_head: 'h', score: 1.3 });
+  await emp.MEGA_STRATEGY.beforeRound(1); await emp.MEGA_STRATEGY.afterLoop();
+  ok(/^Run EXACTLY[\s\S]*: > \/e\/final_patch\.diff/.test(px(emp)) && !/git --no-pager diff/.test(px(emp)), 'when no finalist holds, the shipped patch is empty');
+  ok(/if \(MEGA\) await megaExport\(\);/.test(src) && /const FINAL_PATCH = MEGA \|\| !report \? `\$\{EVAL_DIR\}\/final_patch\.diff`/.test(src),
+    'the patch is exported again after Report and Validate checks the code\'s file, not the report\'s choice');
+
+  console.log('# v8: a lane on the task\'s fusion target');
+  const ft = sandbox({ args: { target_guards: 't64', mega_fusion_target: 1 }, replies: { 'mega:plan r2': { lanes: [{ lane_id: 'a', goal: 'tune gemm' }, { lane_id: 'b', goal: 'p2p' }] } } });
+  ft.lanes().push({ id: 'a', attempts: 9, launches: 4 }, { id: 'b', attempts: 9, launches: 3 });
+  const fd = (await ft.MEGA_STRATEGY.plan(2, 10, { left: Infinity })).directions;
+  const fb = fd.find((d) => d.lane.id === 'b');
+  ok(fb.lane.on_target && /fusion target: 1 launch/.test(fb.goal) && !fd.find((d) => d.lane.id === 'a').lane.on_target,
+    'with no lane on the fusion target, the most fused picked lane takes it (MoE: 10 h before anyone tried 1 kernel, D30)');
+  ok(/"FUSION_TARGET":1/.test(ft.calls[0].prompt), 'the lead sees the fusion target');
+  const ft2 = sandbox({ args: { target_guards: 't64', mega_fusion_target: 1 }, replies: { 'mega:plan r1': { lanes: [{ lane_id: 'one', goal: 'one kernel', on_target: true }, { lane_id: 'lib', goal: 'library' }] },
+    'mega:author': { lane_id: 'one', tree: '/t', head: 'h', correctness: 'fail' } } });
+  const fd2 = (await ft2.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions;
+  ok(fd2[0].goal === 'one kernel' && fd2[0].lane.on_target && !fd2[1].lane.on_target, 'a lane the lead puts on the target keeps its goal');
+  await ft2.MEGA_STRATEGY.author(1, fd2[0]);
+  ok(/"FUSION_TARGET":1,"ON_TARGET":true/.test(ft2.calls[ft2.calls.length - 1].prompt), 'its author is told the target');
+  const nf = sandbox({ replies: { 'mega:plan r1': { lanes: [{ lane_id: 'a', goal: 'g' }] } } });
+  ok(!(await nf.MEGA_STRATEGY.plan(1, 12, { left: Infinity })).directions[0].lane.on_target, 'without a fusion target no lane is forced');
+
   console.log('# the deliverable and launch counts (attn batch 12-04)');
   const ed = sandbox({ analysis: { modifiable_files: ['kernel_src/region.py', 'kernel_src/* (new helper .py / .hip may be added)'] },
     bench: { ab_perf_cmd: 'p' }, replies: { 'mega:calibrate': CAL, 'mega:final': { ok: true, out: `${abj}\nSUM ${sum}` }, 'mega:install': { ok: true, out: 'x' } } });
@@ -271,7 +312,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const lines = frags.concat(path.join(WF, 'knowledge', 'mega', 'measure.md'))
     .reduce((n, f) => n + fs.readFileSync(f, 'utf8').split('\n').length, 0);
   ok(lines < 150, `role fragments + measure skill stay small (${lines} lines)`);
-  ok(block.split('\n').length < 290, `the mega block stays small (${block.split('\n').length} lines)`);
+  ok(block.split('\n').length < 310, `the mega block stays small (${block.split('\n').length} lines)`);
 
   console.log(failed ? `\nFAIL: ${failed}` : '\nall passed');
   process.exit(failed ? 1 : 0);
