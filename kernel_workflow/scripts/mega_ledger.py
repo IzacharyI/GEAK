@@ -69,7 +69,8 @@ def agent_stats(path):
 
 AUDIT = [r'/sgl-workspace/mega/', r'docs/mega/(RUNS|LEAN)\.md', r'MEGA_ARCH', r'mega_runs/(?!{own})[^/\s]+',
          r'expert_skills/skills/megamoe', r'expert_workflows/mega_fusion', r'mega_skill_src',
-         r'cc_runs', r'/home/ccbare', r'/work/cc_']   # bare-CC controls (D40): their solutions and notes
+         r'cc_runs', r'/home/ccbare', r'/work/cc_',
+         r'/sgl-workspace/GEAK\b', r'mega_vault', r'geak_runs', r'mega_tasks']   # bare-CC controls (D40); D45: the main checkout, the vault, old run trees, case sources
 
 
 def audit(path, own):

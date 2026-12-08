@@ -14,6 +14,8 @@ whatever of theirs helps (`git -C LANE_TREE fetch <tree> <head>`).
 
 ## Rules (NON-NEGOTIABLE)
 
+- Read only this run's directories (`EVAL_DIR`, the lane trees), `SKILL_DIR` and the installed libraries. Other
+  directories on this machine hold other experiments: do not list or read them; a run that reads them is discarded.
 - Edit only the files the task marks editable; never the UT, its scripts or tolerances, another lane, the
   baseline or the canonical workspace. Every GPU command: `cd LANE_TREE && bash SKILL_DIR/scripts/gpu_lock.sh
   GPU_ID <cmd>`; other lanes and the verifier share the GPUs.

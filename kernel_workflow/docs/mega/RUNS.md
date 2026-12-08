@@ -56,7 +56,7 @@ not noise; the original path is the same 8 kernels.
 | moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | stopped at 3.4 h (D40) | r1 4 x 1.5 h, then 3 (r2 at 0.8 h) | 1.017x verified (d, stock region; not re-measured) | 8 | none | at 2.7 h the old machine's new mega had ~1.29x and bare CC ~1.45x (l3_mega.png); no lane beat stock with its own kernels |
 | cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 1.5 h (stopped itself; 3 h allowed) | 1 session | **1.100x** t64 (1.090 / 1.054 at t32 / t128), mega_ab 8 pairs 8/8, null 0.35%; **1.086x at 40 min** | 5 | n/a | reuse ASM fmoe, fuse topk+quant and the sort stages, mori IntraNodeLL; $183 |
 | moe-v11 | v11 (a6444aea): D41 method + D42 floor lane, clean tree | l3_mega_moe_ep8 | 2026-12-08 11:32 | 3.72 h (3 h + 43 min final) | r1 4 x 45 min, then 3 x 45 min | **delivered nothing** (install bug, D43); its winner comm 2250eaf re-measured **1.119x** t64 (1.110 / 1.158 at t32 / t128), 8/8, null 0.4% | 4 | none (bug) | verified best: none at 1 h, 1.0125x at 75 min, 1.0765x at 125 min, 1.118x at 156 min; own dispatch (topk+quant+push), own sort, ASM fmoe, own combine |
-| moe-v12 | v12 (3a237860): width = measurement slots + 1 (EP8: 2), floor lane kept until it holds a gate, install fix | l3_mega_moe_ep8 | 2026-12-08 15:37 | 3 h incl. final (deadline 18:36, default 45-min final reserve) | 2 x 45 min per round | running | | | task ws36tgzz1, run wf_847e35e8-0a3 |
+| moe-v12 | v12 (3a237860): width = measurement slots + 1 (EP8: 2), floor lane kept until it holds a gate, install fix | l3_mega_moe_ep8 | 2026-12-08 15:37 | 3 h incl. final (deadline 18:36, default 45-min final reserve) | 2 x 45 min per round | **void** (stopped at 1.1 h) | | | authors read moe-v10b/v11 lane trees and RUNS.md (D45); task ws36tgzz1, run wf_847e35e8-0a3 |
 
 ## Decisions
 
@@ -257,4 +257,25 @@ l3_mega_attn (TP2) on GPUs 0-1, six runs idle, then six while GPUs 2-7 ran the s
 2.52%. A systematic shift cancels inside an interleaved A/B (same load for both arms) and the gate's null pairs are
 measured under the same load, so lanes on a multi-slot case may measure concurrently; the final re-measure runs when
 the lanes have stopped, i.e. alone, and the control/GEAK comparisons are re-measured alone afterwards.
+
+### moe-v12 observations
+
+- 16:42 UTC (1.1 h): **void, stopped.** The audit found 13 reads of earlier results: Analyze listed
+  `/sgl-workspace/mega_runs/` (its own run dir's parent) and ran `find . -name RUNS.md` in the GEAK main checkout; the
+  floor author grepped RUNS.md for moe-v11/v10; fused_ws read moe-v10b's and moe-v11's lane trees. Before that: width
+  2 as designed (floor, fused_ws), floor PASS 1.0234x at ~50 min (8 launches), GPU waiting 31% (v11: 80%).
+
+**D45 (2026-12-08) Isolation by construction, not by deletion.** GEAK's agents run as root, so permissions do not
+hold them (they did for the sandboxed control). v12 found earlier results through three openings: (1) every run's
+dir sat beside the earlier runs' under `mega_runs/`; (2) the run tree's README pointed at `docs/mega/LEAN.md`, which
+the tree no longer had, and the instruments (`mega_run_tree.sh`, `mega_ledger.py`) name the run logs; (3) the tree
+was a git worktree, so `git log` showed the main checkout's commit messages, which carry results. Changes: the run
+tree is an exported copy (`git archive`, no `.git`) without docs/mega, tests, the instruments, the MegaMoE expert
+skills and any mention of the run logs, and `mega_run_tree.sh` refuses a tree that still mentions them; the run's
+workflow tree lives inside its own run dir; earlier runs, controls, `/sgl-workspace/mega` (old result plots) and the
+skill source move to `/root/.mega_vault`; the fragments state what a run may read; the audit flags any access to the
+GEAK main checkout, the vault or `mega_tasks` (cases are copied into the run dir). Isolation of moe-v11 holds
+(its hits were `ls`-only). Done 2026-12-08: vault holds `mega_runs/{20261208_moe_v10,_v10b,_v11,20261209_moe_v12,
+baseline_check,interference,...}`, `cc_runs/20261208_moe_ctrl1`, `geak_runs/*` (moved with `git worktree move`),
+`mega/` and `mega_skill_src/`.
 

@@ -24,6 +24,8 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   stage that dominates once the small ones are gone), one on the fusion target. From round 2, spend the slots on the lanes with the strongest verified evidence (`LADDER`,
   `verified_score`); the others wait, they are not closed, and may be resumed or forked later.
 - `goal` is the outcome you want, not a procedure.
+- Read only this run's directories (`EVAL_DIR`, the lane trees), `SKILL_DIR` and the installed libraries. Other
+  directories on this machine hold other experiments: do not list or read them; a run that reads them is discarded.
 - Method (from earlier fusions, `SKILL_DIR/knowledge/mega/fusion/SKILL.md` §0.1): fusion removes waiting, never
   work, and alone paid at most ~5%; first skeletons ran 0.3-1.05x until every stage was back at parity. So a lane
   that rewrites a tuned stage (in another DSL, or its own GEMM) starts behind; prefer designs that reuse the tuned

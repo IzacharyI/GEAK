@@ -379,7 +379,8 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(frags.every((f) => fs.existsSync(f)), 'every mega role has its fragment');
   const lines = frags.concat(path.join(WF, 'knowledge', 'mega', 'measure.md'))
     .reduce((n, f) => n + fs.readFileSync(f, 'utf8').split('\n').length, 0);
-  ok(lines < 150, `role fragments + measure skill stay small (${lines} lines)`);
+  ok(lines < 156, `role fragments + measure skill stay small (${lines} lines)`);
+  ok(frags.slice(0, 3).every((f) => /other experiments/.test(fs.readFileSync(f, 'utf8'))), 'lead, author and verify are told what a run may read (D45)');
   const refs = frags.flatMap((f) => fs.readFileSync(f, 'utf8').match(/knowledge\/mega\/fusion\/[\w./-]+\.(md|py|h)/g) || []);
   ok(refs.length >= 2 && refs.every((r) => fs.existsSync(path.join(WF, r))), `fusion knowledge the fragments cite exists (${[...new Set(refs)].join(', ')})`);
   ok(block.split('\n').length < 340, `the mega block stays small (${block.split('\n').length} lines)`);

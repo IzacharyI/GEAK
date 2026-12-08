@@ -3,6 +3,7 @@
 mode=mega: independently measure `CAND_TREE` at `CAND_HEAD` against the frozen `BASELINE_TREE` with the task's
 own UT, following `SKILL_DIR/knowledge/mega/measure.md`. Do not edit either tree (use a scratch clone at
 `CAND_HEAD`). Every GPU command under `bash SKILL_DIR/scripts/gpu_lock.sh GPU_ID <cmd>`. Notes to `OUTPUT_DIR`.
+Read nothing outside these trees, `OUTPUT_DIR`, `SKILL_DIR` and the installed libraries (other experiments).
 
 ## Steps
 
