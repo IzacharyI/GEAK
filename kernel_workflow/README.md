@@ -226,7 +226,8 @@ Workflow({ scriptPath: "<WF_DIR>/kernel_workflow.js", args: {
 
 Other args: `mega_turn_s` (round window per lane, 10800; an author that returns early continues inside it), `mega_r1_directions`,
 `mega_directions` (default: measurement slots + 1, at most 4),
-`mega_r1_turn_s` (5400), `mega_fusion_target`, `mega_final_reserve_s` (2700), `mega_pairs` (4),
+`mega_r1_turn_s` (5400), `mega_fusion_target`, `mega_final_reserve_s` (unset: 45 min until the first gate, then twice the longest gate measurement, 15-45 min;
+a round needs 30 min beyond it), `mega_pairs` (4),
 `positive_control` (`{how, expected_pct_lo, expected_pct_hi}`; a device-side delay by default).
 
 ### Deep Research Agent / Research phase (NEW, opt-in)

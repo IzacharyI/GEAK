@@ -37,7 +37,8 @@ function sandbox(opts = {}) {
     const bench = opts.bench || null, analysis = opts.analysis || null;
     ${block}
     return { MEGA_STRATEGY, megaGate, megaCalibrated, roleAgent, lanes: () => megaLanes, ladder: () => megaLadder, setLadder: (x) => { megaLadder = x; },
-      setBase: (b) => { megaBaseLaunches = b; }, state: () => ({ cumulative, finalWinner }) };
+      setBase: (b) => { megaBaseLaunches = b; }, state: () => ({ cumulative, finalWinner }),
+      setVerifyMax: (x) => { megaVerifyMaxS = x; }, reserve: () => megaReserve() };
   `);
   const logs = [];
   return { ...env(opts.args || { target_guards: 't64', regression_floor_by_guard: { t32: 0.98 } }, agentT,
@@ -94,6 +95,16 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(!s.megaCalibrated({ control_pairs_pct: [-6, -6, -6], null_pairs_pct: [0, 0, 0, 0] }), 'fewer than 4 control or null pairs fail');
   ok(s.megaCalibrated({ control_pairs_pct: [-6, -5.5, -7, -6.2], null_pairs_pct: [0.4, -0.5, 0.8, -0.3] }), 'four of each, one lease, is enough');
   ok(!s.megaCalibrated(undefined), 'no control fails');
+
+  console.log('# final reserve follows the case (D46)');
+  const rv0 = sandbox({ deadline: 1, clock: [3000] });
+  ok(rv0.reserve() === 2700 && (await rv0.MEGA_STRATEGY.beforeRound(1)).stop, 'before any gate the reserve is 45 min, and a round needs 30 min on top');
+  const rv1 = sandbox({ deadline: 1, clock: [3000] }); rv1.setVerifyMax(540);
+  ok(rv1.reserve() === 1080 && !(await rv1.MEGA_STRATEGY.beforeRound(1)).stop, 'after 9-min gates (attn TP2) the reserve is 18 min and a 50-min tail is another round');
+  const rv2 = sandbox({ deadline: 1 }); rv2.setVerifyMax(60);
+  ok(rv2.reserve() === 900, 'never under 15 min');
+  const rv3 = sandbox({ deadline: 1, args: { target_guards: 't64', mega_final_reserve_s: 2000 } }); rv3.setVerifyMax(540);
+  ok(rv3.reserve() === 2000, 'a configured reserve is kept');
 
   console.log('# plan: slots, new lanes, investment floor, rewind');
   const k2 = sandbox({ replies: { 'mega:plan r1': { lanes: [{ lane_id: 'a', goal: 'g' }, { lane_id: 'b', goal: 'g' }, { lane_id: 'c', goal: 'g' }] },

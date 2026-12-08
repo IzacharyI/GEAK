@@ -2584,6 +2584,11 @@ const MEGA_TURN_S = Math.max(600, Number(A.mega_turn_s || 10800));              
 // so a good start is less a draw (MoE: the best design came by a different route in each of three runs, D33).
 const MEGA_TURN1_S = Math.max(600, Number(A.mega_r1_turn_s || 5400));
 const MEGA_RESERVE_S = Math.max(600, Number(A.mega_final_reserve_s || 2700));
+// The final reserve follows the case (D46): twice the longest gate measurement seen so far, at least 15 min, at most
+// the configured reserve. attn TP2 kept 45 min for a 9-min final; the last two rounds got 4-min turns that did nothing.
+let megaVerifyMaxS = 0;
+const megaReserve = () => (A.mega_final_reserve_s || !megaVerifyMaxS) ? MEGA_RESERVE_S : Math.min(MEGA_RESERVE_S, Math.max(900, 2 * megaVerifyMaxS));
+const MEGA_MIN_WINDOW_S = 1800;   // a round shorter than this commits nothing (attn-v12 r4/r5): go to the final instead
 const MEGA_PAIRS = Math.max(4, parseInt(A.mega_pairs || 4, 10) || 4);
 const MEGA_FINAL_TRIES = 3;                                                            // finalists re-measured at most
 const MEGA_CONTROL = A.positive_control && typeof A.positive_control === 'object' ? A.positive_control
@@ -2653,7 +2658,9 @@ let megaCal = null; const megaCalOk = async () => !!megaCal && megaCalibrated(((
 // Independent measurement of one head; the gate decides. A later, lower result never replaces a higher one.
 async function megaCheck(l, head, round) {
   if (!(await megaCalOk())) return;
+  const t0 = Date.now();
   const ver = await megaVerify(l, head, `${EVAL_DIR}/round_${round}/${l.id}/verify_${head.slice(0, 7)}`, MEGA_PAIRS, `mega:verify r${round} ${l.id}`);
+  if (ver) megaVerifyMaxS = Math.max(megaVerifyMaxS, (Date.now() - t0) / 1000);
   const g = megaGate(ver, MEGA_PAIRS);
   log(`Mega r${round}: ${l.id} ${head.slice(0, 7)} author ${l.sent}x, verify ${g.score ? g.score.toFixed(4) : '-'}x ${g.pass ? 'PASS' : `fail (${g.why})`}.`);
   const n = Math.max(0, ...(ver && ver.launches || []).map((x) => megaLaunch(x.cand) || 0)) || null;   // launches per call per rank
@@ -2754,7 +2761,7 @@ const MEGA_STRATEGY = {
     })();
     if (round > 1 && !(await megaCalOk())) { stopReason = 'the positive control did not separate from the null arm'; return { stop: true }; }
     const left = DEADLINE_EPOCH ? await secondsLeft(`mega-r${round}`) : Infinity;
-    if (left < MEGA_RESERVE_S + 600) { stopReason = `${Math.round(left / 60)} min left, kept for the final verify`; return { stop: true }; }
+    if (left < megaReserve() + MEGA_MIN_WINDOW_S) { stopReason = `${Math.round(left / 60)} min left, ${Math.round(megaReserve() / 60)} kept for the final verify`; return { stop: true }; }
     return { left };
   },
   plan: async (round, remaining, pre) => {
@@ -2811,7 +2818,7 @@ const MEGA_STRATEGY = {
     let eng = null, turnLeft = left0, empty = false;
     const checks = [];
     for (let left = left0; ; left = await now()) {
-      const windowS = Math.min(TURN - (left0 - left), left - MEGA_RESERVE_S);
+      const windowS = Math.min(TURN - (left0 - left), left - megaReserve());
       if (eng && (!(Number.isFinite(left) && windowS > 1800) || (empty && turnLeft - left < 600))) break;   // see above
       turnLeft = left; const head0 = l.head;
       l.attempts += 1;
