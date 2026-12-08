@@ -194,10 +194,13 @@ phases. Design and evidence: `docs/mega/LEAN.md`.
 
 - **Lanes.** Each lane is an independent attempt at the whole operator: one deep_engineer on its own git tree that
   persists across rounds (continue, open from the baseline, another lane or a ladder rung, rewind to a commit).
-  Round 1 opens up to `mega_r1_directions` (4) lanes for `mega_r1_turn_s` (5400 s); later rounds up to
-  `mega_directions` (3) for `mega_turn_s` (10800 s), chosen by verified evidence; the others wait. With
-  `mega_fusion_target` (launches per call per rank) one lane each round has it as its goal. The tech_lead plans;
-  a lane cannot be closed before `mega_lane_min_attempts` (default 6).
+  Width follows the measurement: by default a round runs as many lanes as measurements fit at once plus one
+  (`gpu_ids` / `gpus_per_job` + 1, at most 4: an 8-GPU case 2 lanes, a 2-GPU case 4); `mega_r1_directions` and
+  `mega_directions` set it explicitly. Round 1 lasts `mega_r1_turn_s` (5400 s), later rounds `mega_turn_s`
+  (10800 s); slots go by verified evidence and the other lanes wait. One round-1 lane is the **floor lane**: the
+  shortest path to a verified gain (keep the tuned stages, fuse the small kernels around them); the controller
+  keeps its slot until it holds a passing gate. With `mega_fusion_target` (launches per call per rank) one lane
+  each round has it as its goal. The tech_lead plans; a lane cannot be closed before `mega_lane_min_attempts` (6).
 - **Board.** Every agent reads and appends to `EVAL_DIR/board.md`; the controller appends each verify verdict
   (`## gate ...`) as it lands, and a lane's next turn gets its last verdict (`LAST_VERIFY`).
 - **Gates in code.** A head its author measured above the best is measured by verify_engineer at once, beside the
@@ -208,8 +211,9 @@ phases. Design and evidence: `docs/mega/LEAN.md`.
   none holds) and `final_fused_patch.diff` (the most fused rung that beats the baseline). Report and Validate
   take those patches as they are.
 - **State.** With `state_dir` the lane registry is written every round; `mega_resume_state=true` continues it.
-- Roles read their normal file plus a short `roles/_fragments/<role>_mega.md`; knowledge under
-  `knowledge/mega/` is reference, opened when useful.
+- Roles read their normal file plus a short `roles/_fragments/<role>_mega.md`, which carries the fusion method
+  (`knowledge/mega/fusion/SKILL.md` §0.1: reach per-stage parity, keep tuned stages, measure before choosing); the
+  rest of `knowledge/mega/` is reference, opened when useful.
 
 ```
 Workflow({ scriptPath: "<WF_DIR>/kernel_workflow.js", args: {
@@ -220,7 +224,8 @@ Workflow({ scriptPath: "<WF_DIR>/kernel_workflow.js", args: {
 }})
 ```
 
-Other args: `mega_turn_s` (round window per lane, 10800; an author that returns early continues inside it), `mega_r1_directions` (4),
+Other args: `mega_turn_s` (round window per lane, 10800; an author that returns early continues inside it), `mega_r1_directions`,
+`mega_directions` (default: measurement slots + 1, at most 4),
 `mega_r1_turn_s` (5400), `mega_fusion_target`, `mega_final_reserve_s` (2700), `mega_pairs` (4),
 `positive_control` (`{how, expected_pct_lo, expected_pct_hi}`; a device-side delay by default).
 
