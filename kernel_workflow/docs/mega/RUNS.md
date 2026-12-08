@@ -53,7 +53,8 @@ not noise; the original path is the same 8 kernels.
 | id | code | case | start (UTC) | wall | lanes | delivered (target) | launches | fused patch | note |
 |---|---|---|---|---|---|---|---|---|---|
 | moe-v10a | v10 (11143787) | l3_mega_moe_ep8 | 2026-12-08 05:42 | stopped at 0.7 h | r1 4 x 1.5 h | **void** | | | Analyze read LEAN.md/RUNS.md (earlier runs' designs and scores); its roadmap's 4 lanes mirror MoE v9 r1 (D38) |
-| moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | deadline 13 h | r1 4 x 1.5 h, then 3 x 3 h | running | | | rerun of v10a from `geak_runs/moe-v10b`; sampler + ledger + audit |
+| moe-v10b | v10 + tools (3c484fff), clean tree | l3_mega_moe_ep8 | 2026-12-08 05:57 | stopped at 3.4 h (D40) | r1 4 x 1.5 h, then 3 (r2 at 0.8 h) | 1.017x verified (d, stock region; not re-measured) | 8 | none | at 2.7 h the old machine's new mega had ~1.29x and bare CC ~1.45x (l3_mega.png); no lane beat stock with its own kernels |
+| cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 3 h | 1 session | running | | | first control on this machine; ENV_AND_TASK.md 5.4 prompt, 3 h |
 
 ## Decisions
 
@@ -140,4 +141,22 @@ for most of each lease (21% use). The capacity loss is inside leases, not in lan
 gpu_lock.sh, no agent change), then keep what is fixed warm. Width stays at 3 until that is measured; (1) waits.
 **D36** (3 lanes): kept for now; the evidence above says the cost of width comes from idle leases, so judge it
 again after warm measurement, not before.
+
+**D40 (2026-12-08) Stop moe-v10b; measure bare Claude Code on this machine first; judge versions on 3 h.**
+Evidence: at 2.7 h moe-v10b had one verified gain, 1.017x from a stock-region change, after 444 author-minutes and
+1.3 M output tokens; the round-1 own-kernel lanes were all slower than stock (0.92-0.98x), and author context
+reached 306K. The old machine's curves (l3_mega.png) had new mega at ~1.29x and bare CC at ~1.45x by then, but
+those are another machine and stack (ROCm/aiter changed), so without a control here neither "v10 is slow" nor "this
+case has less headroom here" can be told apart. Hence: (1) **cc-ctrl1**, bare CC on the same case, prompt
+ENV_AND_TASK.md 5.4, 3 h; (2) from now a version is judged on its first 3 h against that control (time to first
+verified gain, best verified at 1 / 2 / 3 h, final A/B re-measure), so a day holds 3-4 versions, not one; the 13 h
+run is kept only for a version that leads at 3 h.
+*Sandbox* (the original control ran in an image without GEAK; this machine holds GEAK, the old results and the
+run trees): bare CC runs as user `ccbare` with ambient CAP_SYS_PTRACE (mori's symmetric heap needs it across
+ranks; without it every rank hangs in the first barrier), from a copy of the pristine case in /work (md5 equals
+the archive's). /sgl-workspace/{GEAK,geak_runs,mega,mega_runs,mega_skill_src,mega_tasks} and /root are o-rwx, the
+earlier runs' /tmp scratch moved to a root-only dir, /tmp/aiter_configs and aiter's jit dir made writable. Its
+baseline as ccbare: 162.1 / 200.4 / 283.8 us, root's 159.3 / 197.5 / 284.7 (within noise). Output streams to a
+root-only dir; kernel_src is snapshotted every 30 s for the best-so-far curve. It loads only built-in skills and
+plugins, no MCP.
 
