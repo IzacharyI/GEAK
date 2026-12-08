@@ -57,6 +57,8 @@ not noise; the original path is the same 8 kernels.
 | cc-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40) | l3_mega_moe_ep8 | 2026-12-08 09:38 | 1.5 h (stopped itself; 3 h allowed) | 1 session | **1.100x** t64 (1.090 / 1.054 at t32 / t128), mega_ab 8 pairs 8/8, null 0.35%; **1.086x at 40 min** | 5 | n/a | reuse ASM fmoe, fuse topk+quant and the sort stages, mori IntraNodeLL; $183 |
 | moe-v11 | v11 (a6444aea): D41 method + D42 floor lane, clean tree | l3_mega_moe_ep8 | 2026-12-08 11:32 | 3.72 h (3 h + 43 min final) | r1 4 x 45 min, then 3 x 45 min | **delivered nothing** (install bug, D43); its winner comm 2250eaf re-measured **1.119x** t64 (1.110 / 1.158 at t32 / t128), 8/8, null 0.4% | 4 | none (bug) | verified best: none at 1 h, 1.0125x at 75 min, 1.0765x at 125 min, 1.118x at 156 min; own dispatch (topk+quant+push), own sort, ASM fmoe, own combine |
 | moe-v12 | v12 (3a237860): width = measurement slots + 1 (EP8: 2), floor lane kept until it holds a gate, install fix | l3_mega_moe_ep8 | 2026-12-08 15:37 | 3 h incl. final (deadline 18:36, default 45-min final reserve) | 2 x 45 min per round | **void** (stopped at 1.1 h) | | | authors read moe-v10b/v11 lane trees and RUNS.md (D45); task ws36tgzz1, run wf_847e35e8-0a3 |
+| cc-attn-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40), GPUs 0-3 | l3_mega_attn (TP2) | 2026-12-08 18:15 | 3 h | 1 session | running | | n/a | concurrent with attn-v12 on disjoint GPUs (D44); final A/B exclusive |
+| attn-v12 | v12 + D45 (99a264d9), sealed tree in the run dir, GPUs 4-7 (2 slots) | l3_mega_attn (TP2) | 2026-12-08 18:16 | 3 h incl. final | width 3 (slots 2 + 1), 45 min turns | running | | | first run on a TP case and on a 4-GPU pool; run wf_74d0d557-eca |
 
 ## Decisions
 
