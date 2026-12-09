@@ -26,12 +26,12 @@ shapes from the models' Hugging Face configs, every text an author reads rewritt
 | case | pattern | GPUs | what changes vs the base case |
 |---|---|---|---|
 | l3_mega_moe_ep8 (base) | Qwen3-235B-A22B MoE, EP8 | 8 | 16 experts/rank, top-8 |
-| l3_moe_qwen3_235b_ep4 | same layer, EP4 | 4 | 32 experts/rank, 3 peers |
+| l3_moe_qwen3_235b_ep4 | same layer, EP4 | 4 | 32 experts/rank, 3 peers; **validated 2026-12-09**: 8 launches, 233 / 249 / 313 us, stock err 0.044 / 0.044 / 0.053 -> TOL 0.06 (gen_cases `tol`) |
 | l3_moe_qwen3_30b_ep8 | Qwen3-30B-A3B MoE, EP8 | 8 | hidden 2048, inter 768: small GEMMs, comm/latency bound |
 | l3_moe_mixtral_8x7b_ep8 | Mixtral-8x7B MoE, EP8 | 8 | 1 expert/rank, top-2, inter 14336: one large GEMM per rank |
 | l3_moe_dsv3_shape_ep8 | DeepSeek-V3 routed-expert shape, EP8 | 8 | hidden 7168, 256 experts (32/rank); softmax routing, no shared expert (differs from the model) |
 | l3_mega_attn (base) | Qwen3-style block, TP2 | 2 | 16 q / 2 kv per rank |
-| l3_attn_qwen3_235b_tp4 | Qwen3-235B-A22B attention, TP4 | 4 | 16 q / 1 kv per rank |
+| l3_attn_qwen3_235b_tp4 | Qwen3-235B-A22B attention, TP4 | 4 | 16 q / 1 kv per rank; **validated 2026-12-09**: 13 launches, 70.6 / 120 / 291 us, err 0.027 |
 | l3_attn_qwen3_235b_tp8 | same, TP8 | 8 | 8 q / 1 kv per rank, kv heads replicated |
 | l3_attn_qwen3_30b_tp2 | Qwen3-30B-A3B attention, TP2 | 2 | hidden 2048 |
 | l3_attn_qwen3_32b_tp4 | Qwen3-32B attention, TP4 | 4 | hidden 5120, 16 q / 2 kv per rank |

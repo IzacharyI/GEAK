@@ -22,7 +22,11 @@ import shutil
 # name: (kind, fields). MoE: hidden, inter (moe_intermediate), experts, topk, ep. Attn: hidden, hq, hkv (model
 # totals), tp. m_list defaults to the base case's.
 SPECS = {
-    'l3_moe_qwen3_235b_ep4': ('moe', dict(model='Qwen3-235B-A22B MoE layer', hidden=4096, inter=1536, experts=128, topk=8, ep=4)),
+    # tol: the original path's own error must pass. EP4 stock rel err is 0.044 / 0.044 / 0.053 at M 32 / 64 / 128
+    # (2026-12-09, aiter's M=128 path), so 0.05 fails the stock; 0.06 keeps the base case's margin (one more fp8
+    # rounding of the output adds ~0.007).
+    'l3_moe_qwen3_235b_ep4': ('moe', dict(model='Qwen3-235B-A22B MoE layer', hidden=4096, inter=1536, experts=128, topk=8, ep=4,
+                                          tol=0.06, tol_why='stock 0.044 / 0.044 / 0.053 at M 32 / 64 / 128')),
     'l3_moe_qwen3_30b_ep8': ('moe', dict(model='Qwen3-30B-A3B MoE layer', hidden=2048, inter=768, experts=128, topk=8, ep=8)),
     'l3_moe_mixtral_8x7b_ep8': ('moe', dict(model='Mixtral-8x7B MoE layer (one expert per rank)', hidden=4096, inter=14336,
                                             experts=8, topk=2, ep=8)),
@@ -86,6 +90,9 @@ graph/K, report the max over ranks.  Reports: build/{{compile,correctness,perfor
     s = sub1(s, r'^INTER = \d+', f'INTER = {inter}', name)
     s = sub1(s, r'^E = \d+', f'E = {e}', name)
     s = sub1(s, r'^TOPK = \d+', f'TOPK = {k}', name)
+    if f.get('tol'):
+        s = sub1(s, r'^TOL = [0-9.]+ .*$', f"TOL = {f['tol']}                 # rel err vs fp32 reference ({f['tol_why']}; "
+                 "one more fp8 rounding of the output adds ~0.007)", name)
     for a, b in (("this rank's 16 experts", f"this rank's {nl} experts"), ('softmax top-8', f'softmax top-{k}'),
                  ('out bf16 [M, 4096]', f'out bf16 [M, {h}]'), ('# all 128 experts', f'# all {e} experts')):
         s = s.replace(a, b)
@@ -122,7 +129,7 @@ are whatever aiter picks for this shape: count them with `python3 scripts/task_r
             'hidden': h, 'moe_intermediate': inter, 'num_experts': e, 'topk': k, 'ep': ep, 'gpus_per_job': ep,
             'm_list': m_list, 'm_meaning': 'tokens per rank',
             'guards': {'target': [m_list[len(m_list) // 2]], 'regression': [m for i, m in enumerate(m_list) if i != len(m_list) // 2]},
-            'original_kernel_count': None, 'tolerance': {'outputs': None},
+            'original_kernel_count': None, 'tolerance': {'outputs': f.get('tol')},
             'timing': 'CUDA graph, rotating sets >= 1 GiB (own expert weights per set), median of 5, max over ranks',
             'acceptance': {'min_speedup': 1.0}}
     json.dump(meta, open(os.path.join(out, 'meta.json'), 'w'), indent=2)
