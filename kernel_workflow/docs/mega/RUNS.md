@@ -61,7 +61,7 @@ not noise; the original path is the same 8 kernels.
 | attn-v12 | v12 + D45 (99a264d9), sealed tree in the run dir, GPUs 4-7 (2 slots) | l3_mega_attn (TP2) | 2026-12-08 18:16 | 2.3 h (final at 2.1 h; 43 min of 3 h unused, D46) | width 3 (slots 2 + 1), 45 min turns; r4/r5 2-4 min turns | **1.165x** m64 (1.330 / 1.040 at m8 / m256), mega_ab 8 pairs 8/8, null <=1.4%; delivered (343-line patch) | 7 | none (mono1 1-launch 0.58x) | verified 1.124x at 38 min, 1.164x at 76 min, nothing after; audit clean; 6.6 M subagent tokens; run wf_74d0d557-eca |
 | moe-v13 | v12 + D45-D47 (73c19f12), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:03 | stopped at 0.9 h | width 2 (EP8: 1 slot + 1), 45 min turns | **void**: no gate ran (D48) | | | floor lane 6443db6 at 1.0275x (author, 5 launches) never reached a gate: D46 called Date.now(), which a workflow lacks; run wf_11552793-0c4 |
 | moe-v13b | v12 + D45-D48 (af24778c), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:57 | 3.0 h (final at ~2.8 h) | width 2 (EP8: 1 slot + 1), 45 min turns, 4 rounds | **1.049x** t64 (1.058 / 1.029 at t32 / t128), mega_ab 6/6 pairs (2 cand runs crashed, see obs.), null <=2.0%; run's own final 1.038x | 8 | none (wsfuse 7-launch 1.015x failed its gate) | verified 1.046x at 47 min, nothing after; gain is mori IntraNodeLL + 128 blocks only; audit clean; 5.0 M subagent tokens; run wf_ecb3efe9-f46 |
-| moe-v14 | v12 + D45-D50 (ab55e7e6), sealed | l3_mega_moe_ep8 | 2026-12-09 01:13 | 3 h incl. final | width 2, 45 min turns | running | | | tests D49 (floor lane stays on the glue); run wf_5c3881a9-196 |
+| moe-v14 | v12 + D45-D50 (ab55e7e6), sealed | l3_mega_moe_ep8 | 2026-12-09 01:13 | 2.7 h (final at 1.8 h: round 3 skipped, D51) | width 2, 45 min turns, 2 rounds | **1.071x** t64 (1.085 / 1.034 at t32 / t128), mega_ab 8/8, null <=1.8%; run's own final 1.064x | 5 | 3-launch mega_front 1.047x shipped as final_fused_patch | floor_glue fused the glue (8 -> 5) in round 1: 1.051x at ~45 min, 1.062x at ~60 min; mega_front 3 launches 1.060x gated in round 2; audit clean; 3.5 M subagent tokens; run wf_5c3881a9-196 |
 
 ## Decisions
 
@@ -353,3 +353,13 @@ lease; a final runs alone. moe-v14's gates took 9 / 14 / 15 / 22 min (the 22 mos
 and round 3 (72 min left at 1.8 h) was skipped by 2 min; the two finals then took 11 min each. Twice the median
 (29 min) covers both finals and leaves round 3 ~43 min. Also: `test_lane_refs.py` (upstream L0) reads one name per
 `const` line, so the mega schema constants are declared one per line and the author's local is `turnCap`.
+
+### moe-v14 observations
+
+- D49 held: the floor lane fused the small kernels in round 1 (route + quant, sort + scale transpose: 8 -> 5
+  launches) and the round-2 plan kept it there (moe_buf memset: off the critical path; two sort rewrites lost).
+- First 3-launch head to pass a gate on MoE (custom HIP front with routing + quant + P2P push dispatch, ASM fmoe,
+  push combine spread over all xGMI links): 1.060x verified, 1.047x in the final; shipped beside the winner.
+- Ranking on this case (exclusive 8-pair A/B, t64): moe-v11 1.119x, cc-ctrl1 1.100x, moe-v14 1.071x, moe-v13b
+  1.049x. moe-v14 lost round 3 to D46 (fixed by D51); with ~43 more minutes the floor lane had no queued idea,
+  so the gap to cc-ctrl1 (which also replaced the sort stages and used a tuned ASM kernel per M) stays open.
