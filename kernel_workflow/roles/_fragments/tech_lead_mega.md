@@ -20,8 +20,8 @@ operator (a git tree that persists across rounds), worked by one deep_engineer f
   controller keeps its slot until it holds a passing gate): the shortest path to a
   verified gain, keeping the stages that are already tuned and removing the small kernels, copies and waits around
   them (fuse them, retire them, library options), so the run holds a verified result early and the others have a
-  base to fork. Give the others structurally different designs aimed at what the floor lane cannot reach (the
-  stage that dominates once the small ones are gone), one on the fusion target. From round 2, spend the slots on the lanes with the strongest verified evidence (`LADDER`,
+  base to fork; after its first gate it stays on those small kernels until each is fused, retired or measured not
+  to pay. Give the others structurally different designs for the stage that dominates once the small ones are gone, one on the fusion target. From round 2, spend the slots on the lanes with the strongest verified evidence (`LADDER`,
   `verified_score`); the others wait, they are not closed, and may be resumed or forked later.
 - `goal` is the outcome you want, not a procedure.
 - Read only this run's directories (`EVAL_DIR`, the lane trees), `SKILL_DIR` and the installed libraries. Other

@@ -83,7 +83,8 @@ def main():
                 rc, out = run(a.perf, d, a.timeout)
                 got[arm] = times(out, rx) if rc == 0 else {}
                 if rc != 0:
-                    res['errors'].append(f'{arm} pair {i}: rc={rc} ' + out[-500:])
+                    first = [l for l in out.splitlines() if re.search(r'Error|Traceback|error:|Abort|fault|Timeout', l) and 'Terminating process' not in l][:3]
+                    res['errors'].append(f'{arm} pair {i}: rc={rc} ' + ' | '.join(first)[:600] + ' ... ' + out[-300:])   # the cause, not only the teardown
             for case, b in got['base'].items():
                 if case in got['cand']:
                     res['pairs'].append({'case': case, 'base_ms': b, 'cand_ms': got['cand'][case], 'pair': i})

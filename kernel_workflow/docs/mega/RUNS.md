@@ -60,7 +60,7 @@ not noise; the original path is the same 8 kernels.
 | cc-attn-ctrl1 | bare Claude Code 2.1.332 (Opus 5.5), sandboxed (D40), GPUs 0-3 | l3_mega_attn (TP2) | 2026-12-08 18:15 | **1.07 h** (stopped itself; 3 h allowed) | 1 session | **1.171x** m64 (1.339 / 1.081 at m8 / m256), mega_ab 8 pairs 8/8, null <=0.95% | 7 (8 at m256) | n/a | Triton qk-norm+RoPE+KV write, own Triton paged attention (80 vs ll4mi 90 us), aiter fused AR+RMSNorm+fp8 at M<=64; $75, 112 turns |
 | attn-v12 | v12 + D45 (99a264d9), sealed tree in the run dir, GPUs 4-7 (2 slots) | l3_mega_attn (TP2) | 2026-12-08 18:16 | 2.3 h (final at 2.1 h; 43 min of 3 h unused, D46) | width 3 (slots 2 + 1), 45 min turns; r4/r5 2-4 min turns | **1.165x** m64 (1.330 / 1.040 at m8 / m256), mega_ab 8 pairs 8/8, null <=1.4%; delivered (343-line patch) | 7 | none (mono1 1-launch 0.58x) | verified 1.124x at 38 min, 1.164x at 76 min, nothing after; audit clean; 6.6 M subagent tokens; run wf_74d0d557-eca |
 | moe-v13 | v12 + D45-D47 (73c19f12), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:03 | stopped at 0.9 h | width 2 (EP8: 1 slot + 1), 45 min turns | **void**: no gate ran (D48) | | | floor lane 6443db6 at 1.0275x (author, 5 launches) never reached a gate: D46 called Date.now(), which a workflow lacks; run wf_11552793-0c4 |
-| moe-v13b | v12 + D45-D48 (af24778c), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:57 | 3 h incl. final | width 2 (EP8: 1 slot + 1), 45 min turns | running | | | rerun of moe-v13; attn runs moved to the vault first; run wf_ecb3efe9-f46 |
+| moe-v13b | v12 + D45-D48 (af24778c), sealed tree in the run dir | l3_mega_moe_ep8 | 2026-12-08 21:57 | 3.0 h (final at ~2.8 h) | width 2 (EP8: 1 slot + 1), 45 min turns, 4 rounds | **1.049x** t64 (1.058 / 1.029 at t32 / t128), mega_ab 6/6 pairs (2 cand runs crashed, see obs.), null <=2.0%; run's own final 1.038x | 8 | none (wsfuse 7-launch 1.015x failed its gate) | verified 1.046x at 47 min, nothing after; gain is mori IntraNodeLL + 128 blocks only; audit clean; 5.0 M subagent tokens; run wf_ecb3efe9-f46 |
 
 ## Decisions
 
@@ -319,3 +319,30 @@ the author's `Promise.all` swallowed it, so moe-v13 ran 55 min with a 1.0275x he
 gate is timed by two `secondsLeft` reads; a failed check is logged; a test rejects `Date` in the mega block and one
 checks that a throwing verify is logged. Lesson for this loop: a change that touches the gate path gets a 10-min
 smoke run on GPUs before a measured run.
+
+### moe-v13b observations
+
+- Gates ran (D48 holds): 4 gates, ~7 min each, so the reserve fell to 15 min (D46) and round 4 got ~40-min windows;
+  authors continued past the old 30-min bar (D47: 23 + 1 min, 20 + 6 min turns).
+- Result 1.049x, below cc-ctrl1 1.100x and moe-v11 1.119x. The only gain is a mori setting (IntraNodeLL, 128 blocks)
+  that cc-ctrl1 also used; no launch was cut. The ~27-29 us of small kernels around fmoe and mori (topk + quant,
+  two sort passes, scale transpose; 8 -> 5 launches) that cc-ctrl1 and moe-v11 fused was never touched.
+- Why: both v13 plans named that glue as the floor lane's goal. In void v13 it was the whole goal and the author
+  did it (5 launches, 1.0275x author-measured at 42 min). In v13b the goal also listed library variants and mori
+  knobs; the author took the knobs (gate 1.046x at 47 min), and from round 2 the lead sent the floor lane to the
+  expert stage (aiter 2-stage CK, zero-copy combine), which lost or was wrong at M >= ~192. One run per version
+  cannot separate a version change from this plan-level variance: v13 and v13b ran nearly the same code.
+- wsfuse (fusion target): a Triton weight-stationary expert core reached 7 launches and, with a register prefetch
+  of the weight stream, ~1.025x t64 / ~1.10x t128 by its author, but failed its gate at 1.015x (5/6 won, median
+  under 1 + noise 2.3%).
+- Final A/B: cand pairs 6 and 7 exited rc=1 back to back (base runs before and after were fine); 6 reruns of the
+  candidate alone afterwards all passed at 188-190 us. mega_ab kept only the last 500 chars (teardown), so the
+  cause is unknown; likely transient (it did not recur), but recorded as a risk on mori IntraNodeLL.
+
+**D49 (2026-12-09) The floor lane stays on the small kernels after its first gate.** Tech-lead fragment: after its
+first gate the floor lane stays on the small kernels around the tuned stages until each is fused, retired or
+measured not to pay; the dominant stage is the other lanes' work. Evidence: moe-v13b left ~14% of t64 (27-29 us of
+198) untouched for 2 h while both lanes worked on the expert stage; cc-ctrl1 and moe-v11 won with that glue.
+
+**D50 (2026-12-09) mega_ab records the error, not the teardown.** A failed run's entry now starts with its first
+lines matching Error/Traceback/fault/Timeout, then the tail.
