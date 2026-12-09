@@ -40,7 +40,7 @@ function sandbox(opts = {}) {
     ${block}
     return { MEGA_STRATEGY, megaGate, megaCalibrated, roleAgent, lanes: () => megaLanes, ladder: () => megaLadder, setLadder: (x) => { megaLadder = x; },
       setBase: (b) => { megaBaseLaunches = b; }, state: () => ({ cumulative, finalWinner }),
-      setVerifyMax: (x) => { megaVerifyMaxS = x; }, reserve: () => megaReserve() };
+      setVerifyMax: (...x) => { megaVerifyS.push(...x); }, reserve: () => megaReserve() };
   `);
   const logs = [];
   return { ...env(opts.args || { target_guards: 't64', regression_floor_by_guard: { t32: 0.98 } }, agentT,
@@ -103,6 +103,8 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(rv0.reserve() === 2700 && (await rv0.MEGA_STRATEGY.beforeRound(1)).stop, 'before any gate the reserve is 45 min, and a round needs 30 min on top');
   const rv1 = sandbox({ deadline: 1, clock: [3000] }); rv1.setVerifyMax(540);
   ok(rv1.reserve() === 1080 && !(await rv1.MEGA_STRATEGY.beforeRound(1)).stop, 'after 9-min gates (attn TP2) the reserve is 18 min and a 50-min tail is another round');
+  const rv4 = sandbox({ deadline: 1 }); rv4.setVerifyMax(897, 1314, 845, 543);
+  ok(Math.abs(rv4.reserve() - 1742) < 1, 'the median gate sets it, not one gate that waited for the lease (moe-v14: 29 min, not 44; D51)');
   const rv2 = sandbox({ deadline: 1 }); rv2.setVerifyMax(60);
   ok(rv2.reserve() === 900, 'never under 15 min');
   const rv3 = sandbox({ deadline: 1, args: { target_guards: 't64', mega_final_reserve_s: 2000 } }); rv3.setVerifyMax(540);
@@ -409,7 +411,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(frags.slice(0, 3).every((f) => /other experiments/.test(fs.readFileSync(f, 'utf8'))), 'lead, author and verify are told what a run may read (D45)');
   const refs = frags.flatMap((f) => fs.readFileSync(f, 'utf8').match(/knowledge\/mega\/fusion\/[\w./-]+\.(md|py|h)/g) || []);
   ok(refs.length >= 2 && refs.every((r) => fs.existsSync(path.join(WF, r))), `fusion knowledge the fragments cite exists (${[...new Set(refs)].join(', ')})`);
-  ok(block.split('\n').length < 340, `the mega block stays small (${block.split('\n').length} lines)`);
+  ok(block.split('\n').length < 345, `the mega block stays small (${block.split('\n').length} lines)`);
 
   console.log(failed ? `\nFAIL: ${failed}` : '\nall passed');
   process.exit(failed ? 1 : 0);

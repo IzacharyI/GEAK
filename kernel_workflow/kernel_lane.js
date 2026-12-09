@@ -2562,8 +2562,11 @@ Return ONLY the structured JSON the role file specifies (a StructuredOutput tool
 // for itself: lanes that persist across rounds (a registry + STATE), a shared board, independent measurement,
 // and acceptance gates decided here in code. Phases are the lane's own multi-GPU (UT_MR) path.
 // ===========================================================================
-const STR = { type: 'string' }, NUM_N = { type: ['number', 'null'] }, BOOL = { type: 'boolean' };
-const STRS = { type: 'array', items: STR }, ROWS = { type: 'array', items: { type: 'object', additionalProperties: true } };
+const STR = { type: 'string' };
+const NUM_N = { type: ['number', 'null'] };
+const BOOL = { type: 'boolean' };
+const STRS = { type: 'array', items: STR };
+const ROWS = { type: 'array', items: { type: 'object', additionalProperties: true } };
 const argList = (v) => (Array.isArray(v) ? v : String(v || '').split(',')).map((s) => String(s).trim()).filter(Boolean);
 const TARGET_GUARDS = argList(A.target_guards);
 const MEGA_FLOORS = A.regression_floor_by_guard && typeof A.regression_floor_by_guard === 'object' ? A.regression_floor_by_guard : {};
@@ -2584,10 +2587,12 @@ const MEGA_TURN_S = Math.max(600, Number(A.mega_turn_s || 10800));              
 // so a good start is less a draw (MoE: the best design came by a different route in each of three runs, D33).
 const MEGA_TURN1_S = Math.max(600, Number(A.mega_r1_turn_s || 5400));
 const MEGA_RESERVE_S = Math.max(600, Number(A.mega_final_reserve_s || 2700));
-// The final reserve follows the case (D46): twice the longest gate measurement seen so far, at least 15 min, at most
-// the configured reserve. attn TP2 kept 45 min for a 9-min final; the last two rounds got 4-min turns that did nothing.
-let megaVerifyMaxS = 0;
-const megaReserve = () => (A.mega_final_reserve_s || !megaVerifyMaxS) ? MEGA_RESERVE_S : Math.min(MEGA_RESERVE_S, Math.max(900, 2 * megaVerifyMaxS));
+// The final reserve follows the case (D46): twice the median gate measurement so far, at least 15 min, at most the
+// configured reserve. The median, not the longest (D51): a gate's wall includes its wait for the lease, a final runs
+// alone; moe-v14's 22-min gate (mostly queue) set a 44-min reserve for two 11-min finals and skipped round 3.
+const megaVerifyS = [];
+const megaReserve = () => (A.mega_final_reserve_s || !megaVerifyS.length) ? MEGA_RESERVE_S
+  : Math.min(MEGA_RESERVE_S, Math.max(900, 2 * megaMedian(megaVerifyS)));
 const MEGA_MIN_WINDOW_S = 1800;   // a round shorter than this commits nothing (attn-v12 r4/r5): go to the final instead
 const MEGA_PAIRS = Math.max(4, parseInt(A.mega_pairs || 4, 10) || 4);
 const MEGA_FINAL_TRIES = 3;                                                            // finalists re-measured at most
@@ -2661,7 +2666,7 @@ async function megaCheck(l, head, round) {
   const t0 = DEADLINE_EPOCH ? await secondsLeft(`mega-v${round}-${l.id}`) : Infinity;   // no Date in a workflow (D48)
   const ver = await megaVerify(l, head, `${EVAL_DIR}/round_${round}/${l.id}/verify_${head.slice(0, 7)}`, MEGA_PAIRS, `mega:verify r${round} ${l.id}`);
   const t1 = ver && Number.isFinite(t0) ? await secondsLeft(`mega-v${round}-${l.id}`) : Infinity;
-  if (Number.isFinite(t1) && t0 > t1) megaVerifyMaxS = Math.max(megaVerifyMaxS, t0 - t1);
+  if (Number.isFinite(t1) && t0 > t1) megaVerifyS.push(t0 - t1);
   const g = megaGate(ver, MEGA_PAIRS);
   log(`Mega r${round}: ${l.id} ${head.slice(0, 7)} author ${l.sent}x, verify ${g.score ? g.score.toFixed(4) : '-'}x ${g.pass ? 'PASS' : `fail (${g.why})`}.`);
   const n = Math.max(0, ...(ver && ver.launches || []).map((x) => megaLaunch(x.cand) || 0)) || null;   // launches per call per rank
@@ -2813,17 +2818,17 @@ const MEGA_STRATEGY = {
   // notes while 15 min remain (D47; 30 cut attn-v12 turns to 10-35 of 45 min), and a quick turn (<10 min) that commits nothing ends it. A head its author measured
   // above the best is verified at once, beside the next turn; the window waits only for the last verify.
   author: async (round, d) => {
-    const l = d.lane, TURN = d.turn_s || MEGA_TURN_S;
+    const l = d.lane, turnCap = d.turn_s || MEGA_TURN_S;
     const now = () => (DEADLINE_EPOCH ? secondsLeft(`mega-a${round}-${l.id}`) : Infinity);
     const left0 = await now();
     let eng = null, turnLeft = left0, empty = false;
     const checks = [];
     for (let left = left0; ; left = await now()) {
-      const windowS = Math.min(TURN - (left0 - left), left - megaReserve());
+      const windowS = Math.min(turnCap - (left0 - left), left - megaReserve());
       if (eng && (!(Number.isFinite(left) && windowS > 900) || (empty && turnLeft - left < 600))) break;   // see above
       turnLeft = left; const head0 = l.head;
       l.attempts += 1;
-      const turnS = Math.round(Math.max(600, Math.min(TURN, windowS)));
+      const turnS = Math.round(Math.max(600, Math.min(turnCap, windowS)));
       const peers = megaTable().filter((x) => x.lane_id !== l.id && !x.closed);
       eng = await agentT(roleAgent('deep_engineer', 'optimize', `Advance lane ${l.id} only.`, {
         LANE_ID: l.id, PEERS: peers, LANE_TREE: l.tree, LANE_HEAD: l.head, PARENT_TREE: l.parent_tree, PARENT_HEAD: l.parent_head,

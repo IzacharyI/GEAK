@@ -347,3 +347,9 @@ measured not to pay; the dominant stage is the other lanes' work. Evidence: moe-
 
 **D50 (2026-12-09) mega_ab records the error, not the teardown.** A failed run's entry now starts with its first
 lines matching Error/Traceback/fault/Timeout, then the tail.
+
+**D51 (2026-12-09) The reserve follows the median gate, not the longest.** A gate's wall includes its wait for the
+lease; a final runs alone. moe-v14's gates took 9 / 14 / 15 / 22 min (the 22 mostly queue), so D46 kept 44 min
+and round 3 (72 min left at 1.8 h) was skipped by 2 min; the two finals then took 11 min each. Twice the median
+(29 min) covers both finals and leaves round 3 ~43 min. Also: `test_lane_refs.py` (upstream L0) reads one name per
+`const` line, so the mega schema constants are declared one per line and the author's local is `turnCap`.
