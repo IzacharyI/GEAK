@@ -2940,18 +2940,7 @@ const MEGA_STRATEGY = {
     return { left };
   },
   plan: async (round, remaining, pre) => {
-    // The fusion target keeps two structures while their verified heads on the lowest rung are within 15% of each
-    // other: first drafts do not rank structures (attn TP4 12-10: 0.490x vs 0.498x, the dropped one was the
-    // structure a bare session took to 1.2x). One extra slot holds the second.
-    const fr = megaFrontier(), rivals = megaLanes.filter((l) => round > 1 && !l.closed && l.valid_n === fr)
-      .sort((a, b) => b.valid - a.valid);
-    // Correction: a leader still below the baseline that gained under 3% since the last plan has stalled; the
-    // best parked rival on that rung gets its slot back (TP4: flags 0.94x -> 0.947x while barrier waited 6 h).
-    const lead = rivals[0];
-    const stalled = lead && lead.valid < 1 && lead.valid_at_plan && lead.valid < lead.valid_at_plan * 1.03;
-    for (const l of megaLanes) l.valid_at_plan = l.valid;
-    const pair = rivals.length > 1 && (rivals[1].valid >= 0.85 * lead.valid || stalled) ? rivals.slice(0, 2) : [];
-    const slots = Math.min((round === 1 ? MEGA_K1 : MEGA_K) + (pair.length ? 1 : 0), remaining);
+    const slots = Math.min(round === 1 ? MEGA_K1 : MEGA_K, remaining);
     const reply = await agentT(roleAgent('tech_lead', 'plan_round', `Round ${round}: assign up to ${slots} lanes.`, {
       EVAL_DIR, BOARD: megaBoard(), ROUND: round, SLOTS: slots, LANES: megaTable(), LADDER: megaLadder,
       TURN_S: megaTurn(round),
@@ -2977,25 +2966,23 @@ const MEGA_STRATEGY = {
       if (l && l.attempts >= MEGA_MIN_ATTEMPTS) { l.closed = true; log(`Mega r${round}: closed ${id}.`); }
       else if (l) log(`Mega r${round}: close of ${id} refused (${l.attempts}/${MEGA_MIN_ATTEMPTS} attempts).`);
     }
-    const picked = [], ids = new Set(((reply && reply.lanes) || []).map((a) => a.lane_id));
-    const held = pair.filter((l) => !ids.has(l.id)).length;   // slots kept for rivals the lead did not plan
+    const picked = [];
     const take = (l, goal, rewind, cap = slots) => {
       if (picked.length >= cap || l.idle_until === round || picked.some((d) => d.lane === l)) return;
       l.rewind_to = /^[0-9a-f]{7,40}$/.test(String(rewind || '')) ? rewind : '';
       picked.push({ id: `r${round}_${l.id}`, lane: l, goal: String(goal || l.next || 'continue'), specialty: 'mega' });
     };
     for (const a of (reply && reply.lanes) || []) {
-      if (live(a.lane_id)) take(live(a.lane_id), a.goal, a.rewind_to, slots - held);
+      if (live(a.lane_id)) take(live(a.lane_id), a.goal, a.rewind_to);
       else if (/^[a-z0-9_]{1,40}$/.test(String(a.lane_id || '')) && !megaLanes.some((l) => l.id === a.lane_id)) {
         // A new lane starts from the baseline, another lane's head, or a rung's stone.
         const r = megaLadder[a.from_rung], p = megaLanes.find((l) => l.id === (r ? r.lane : a.parent) && l.head);
         const lane = { id: a.lane_id, parent: p ? p.id : 'baseline', parent_tree: p ? p.tree : CANONICAL,
           parent_head: p ? (r ? r.head : p.head) : '', tree: `${EVAL_DIR}/lanes/${a.lane_id}`, head: '',
           attempts: 0, score: null, seed: p ? p.seed : '' };
-        if (picked.length < slots - held) { megaLanes.push(lane); take(lane, a.goal); }
+        if (picked.length < slots) { megaLanes.push(lane); take(lane, a.goal); }
       }
     }
-    for (const l of pair) take(l, l.next);
     for (const l of megaLanes) if (!l.closed && l.attempts < MEGA_MIN_ATTEMPTS) take(l, l.next);   // investment floor
     if (!picked.length && megaLanes.some((l) => !l.closed && l.idle_until === round)) return { skip: true };
     if (!picked.length) { stopReason = (reply && reply.reasoning) || 'no lane planned'; return { stop: true }; }
