@@ -2622,11 +2622,20 @@ const megaEditable = () => [...new Set(((analysis && analysis.modifiable_files) 
   .map((x) => (/[*?[<{]/.test(x) ? x.slice(0, x.search(/[*?[<{]/)).replace(/[^/]*$/, '') : x).replace(/\/+$/, ''))
   .filter((x) => x && !/^\.*$/.test(x) && !x.startsWith('/') && !x.includes('..')))];
 const megaNear = () => [...new Set(megaEditable().map((x) => x.replace(/\/?[^/]*$/, '')).filter(Boolean))];
-// Shell: the deliverable diff a..b (editable paths, then files added beside them).
 const megaDelivDiff = (git, a, b) => { const ed = megaEditable().map(shq).join(' ');
   const near = megaNear().map(shq).join(' '), ex = megaEditable().map((x) => shq(`:(exclude)${x}`)).join(' ');
   return `{ ${git} diff --no-renames --binary ${a} ${b} -- ${ed}; ${near ? `${git} diff --no-renames --binary ` +
     `--diff-filter=A ${a} ${b} -- ${near} ${ex}; ` : ''}}`; };
+// A head's deliverable as one commit on a tree (fast-forward when nothing is marked editable). It stages every passing
+// head and installs the final one, so a delivery that cannot install fails at the first verify, not at the end.
+// (no `git apply --allow-empty`: git < 2.35 rejects the flag, so an empty diff is skipped instead)
+const megaShip = (dir, l, head) => { const g = `git -C ${dir}`;
+  const ship = megaEditable().length ? `D=$(mktemp) && ${megaDelivDiff(g, 'HEAD', '"$H"')} > $D && ` +
+    `{ [ ! -s $D ] || ${g} apply --index $D; } && ` +
+    `${g} -c user.name=mega -c user.email=mega@local commit -q --allow-empty -m "mega: ${l.id} $H (editable paths)"`
+    : `${g} merge -q --ff-only "$H"`;
+  return `H=$(git -C ${l.tree} rev-parse --verify ${head}^{commit}) && ` +
+    `${g} fetch -q ${l.tree} '+refs/heads/*:refs/mega/${l.id}/*' && ${ship}`; };
 const megaMedian = (v) => {
   const s = [...v].sort((a, b) => a - b), m = s.length >> 1;
   return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null;
@@ -2635,12 +2644,8 @@ const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, autho
   note, next, valid, valid_n }) => ({ lane_id: id, parent, tree, head, attempts, author_score,
   verified_score: score, launches, closed: !!closed, note, next,
   best_valid: valid ? { score: valid, launches: valid_n } : null }));
-// Memory is the lane's experience store (WarmStart read, update_experience + experience write at the end):
-// stored versions of this operator become seed lanes verified here like any head, so a repeated task starts at
-// its best known version; the learned cards and the multi-GPU fusion method cards are optional reading.
 let megaKbSeeds = [], megaSeedChecks = [], megaDelivered = {};
-// Headroom: the lead's lower bound for the target case (bytes / bandwidth or compute, with its basis); every
-// verified speedup is reported as the share of that floor it reaches, so a run shows whether more work can pay.
+// Headroom: each verified speedup as the share it reaches of the lead's lower bound for the target case.
 let megaFloor = null;
 const megaFloorPct = (score) => {
   const c = megaFloor && (BASELINE_PER_CASE || []).find((r) => r && r.name === megaFloor.case);
@@ -2692,8 +2697,7 @@ function megaAccuracyFail(rows) {
   return !ok.length ? 'no error rows' : bad ? `${bad.case} ${bad.output} ${bad.cand}/${bad.base}` : '';
 }
 
-// Acceptance (evidence in, verdict out): correctness, rules, precision, graph replay, a target win beyond the noise,
-// floors, launches.
+// Acceptance: correctness, rules, precision, graph replay, a target win beyond the noise, floors, launches.
 function megaGate(ver, pairsNeeded) {
   if (!ver) return { pass: false, why: 'no verify result' };
   if (says(ver.constraints, 'fail')) return { pass: false, why: 'task rule broken' };
@@ -2735,8 +2739,7 @@ const MEGA_VERIFY_SCHEMA = obj({ correctness: STR, constraints: STR, pairs: ROWS
   graph_replay: STR, error_check_out: STR, notes: STR }, ['correctness', 'pairs']);
 const megaState = () => ({ lanes: megaLanes, best: megaBest && megaBest.id, base_launches: megaBaseLaunches,
   ladder: megaLadder, floor: megaFloor });
-// The positive control runs beside round 1 (25 of 34 min before the first author on MoE); a failed one accepts
-// nothing.
+// The positive control runs beside round 1 (25 of 34 min before the first author on MoE); a failed one accepts none.
 let megaCal = null;
 const megaCalOk = async () => !!megaCal && megaCalibrated(((await megaCal) || {}).positive_control);
 
@@ -2756,7 +2759,15 @@ async function megaCheck(l, head, round) {
     if (ver && megaErrArgs()) ver.accuracy = ((await megaChecked(ver.error_check_out, `${out}/err.out`, l.id)) || {})
       .accuracy;
   }
-  const g = megaGate(ver, MEGA_PAIRS);
+  let g = megaGate(ver, MEGA_PAIRS);
+  if (g.pass) {   // rehearse the delivery now: a head whose deliverable does not install is not a result
+    const S = `${EVAL_DIR}/staged/${l.id}_${head.slice(0, 7)}`;
+    const r = await megaRun(`rm -rf ${S} && git clone -q ${CANONICAL} ${S} && ${megaShip(S, l, head)} && ` +
+      `git -C ${S} diff --binary $(git -C ${CANONICAL} rev-parse HEAD) HEAD > ${S}.diff && rm -rf ${S} && ` +
+      `echo staged`, `mega:stage ${l.id}`);
+    if (!(r && r.ok)) g = { pass: false, why: `deliverable does not install: ${String(r && r.out).slice(-200)}` };
+    else if (!(megaBest && megaBest.score >= g.score)) log(`Mega: best deliverable so far ${S}.diff (${g.score}x).`);
+  }
   if (g.pass && megaScripted()) megaAb[head] = ver;   // the final tops it up
   log(`Mega r${round}: ${l.id} ${head.slice(0, 7)} author ${l.sent}x, ` +
     `verify ${g.score ? g.score.toFixed(4) : '-'}x ${g.pass ? 'PASS' : `fail (${g.why})`}.`);
@@ -2773,10 +2784,8 @@ async function megaCheck(l, head, round) {
 const megaOnly = () => (megaEditable().length   // the deliverable: base + the head's changes under the editable paths
   ? ` --base-rev $(git -C ${CANONICAL} rev-parse HEAD) --only ${shq(megaEditable().join(','))}` : '');
 // Correctness on both trees with every output's error read by the script (verify runs it as its correctness step).
-const megaErrCmd = (l, head, out) => `mkdir -p ${out} && cd ${EVAL_DIR}/baseline && bash ${WORKFLOW_DIR}/scripts/` +
-  `gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/scripts/mega_ab.py --cand-tree ${l.tree} --cand-head ${head} ` +
-  `--perf true --correct ${shq(bench.ab_correct_cmd)} --pairs 0 --nulls 0 --scratch ${out}/err${megaOnly()}` +
-  `${megaErrArgs()} | tee ${out}/err.out`;
+const megaErrCmd = (l, head, out) => `mkdir -p ${out} && ${megaAbCmd(l.tree, head, `${out}/err`,
+  `--perf true --correct ${shq(bench.ab_correct_cmd)} --pairs 0 --nulls 0`)} | tee ${out}/err.out`;
 function megaVerify(lane, head, outDir, pairs, label, timed = false) {
   return agentT(roleAgent('verify_engineer', 'verify', `Measure lane ${lane.id} at ${head}.`, {
     ...(timed ? { TIMED_BY_SCRIPT: 'true' } : megaErrArgs() ? { ERROR_CHECK: megaErrCmd(lane, head, outDir) } : {}),
@@ -2798,15 +2807,20 @@ const megaScripted = () => !!(bench && bench.ab_perf_cmd) && !megaNoAb;
 const megaUnread = (j) => { if (!j || j.correctness !== 'pass' || (j.pairs || []).length) return false;
   log('Mega: the A/B script read no timing lines from the UT (ab_regex?); verify measures instead.');
   return (megaNoAb = true); };
+// One command for every use of the script: verify, final, precision alone, and the author's own measure.
+const megaAbCmd = (tree, head, scratch, args) => `cd ${EVAL_DIR}/baseline && GEAK_GPU_RUN_TIMEOUT=7200 ` +
+  `bash ${WORKFLOW_DIR}/scripts/gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/scripts/mega_ab.py ` +
+  `--cand-tree ${tree} --cand-head ${head} --scratch ${scratch}${megaOnly()}${megaErrArgs()} ${args}`;
+const megaTimed = () => `--perf ${shq(bench.ab_perf_cmd)} --correct ${shq(bench.ab_correct_cmd || '')}` +
+  `${bench.ab_regex ? ` --regex ${shq(bench.ab_regex)}` : ''}`;
 async function megaScript(l, head, out, pairs, label) {
-  const r = await megaRun(`mkdir -p ${out} && cd ${EVAL_DIR}/baseline && GEAK_GPU_RUN_TIMEOUT=7200 ` +
-    `bash ${WORKFLOW_DIR}/scripts/gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/scripts/mega_ab.py ` +
-    `--cand-tree ${l.tree} --cand-head ${head} --perf ${shq(bench.ab_perf_cmd)} ` +
-    `--correct ${shq(bench.ab_correct_cmd || '')} --pairs ${pairs} --scratch ${out}/ab${megaOnly()}` +
-    `${bench.ab_regex ? ` --regex ${shq(bench.ab_regex)}` : ''}` +
-    `${megaErrArgs()} | tee ${out}/ab.out`, label);
+  const cmd = megaAbCmd(l.tree, head, `${out}/ab`, `${megaTimed()} --pairs ${pairs}`);
+  const r = await megaRun(`mkdir -p ${out} && ${cmd} | tee ${out}/ab.out`, label);
   return megaChecked(r && r.out, `${out}/ab.out`, l.id);
 }
+// The author's measure is the judge's own script on the lane's committed HEAD, fewer pairs, a short summary.
+const megaAuthorAb = (l, round) => megaAbCmd(l.tree, 'HEAD', `${EVAL_DIR}/round_${round}/${l.id}/ab`,
+  `${megaTimed()} --pairs 2 --nulls 0 --brief`);
 async function megaFinalGate(l, head, out = `${EVAL_DIR}/final/${l.id}_${head.slice(0, 7)}`) {
   if (!megaScripted()) {
     return megaGate(await megaVerify(l, head, out, 2 * MEGA_PAIRS, `mega:final ${l.id}`), 2 * MEGA_PAIRS);
@@ -2980,6 +2994,7 @@ const MEGA_STRATEGY = {
         BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score }, LADDER: megaLadder, TARGET_GUARDS,
         REGRESSION_FLOORS: MEGA_FLOORS, GPU_ID: megaGpus(), GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob),
         SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, BASELINE_PER_CASE, OUTPUT_DIR: `${EVAL_DIR}/round_${round}/${l.id}`,
+        ...(megaScripted() ? { AB_CMD: megaAuthorAb(l, round) } : {}),
         codebase_context: `${EVAL_DIR}/codebase_context.md`,
       }), { phase: 'Optimize', label: `mega:author r${round} ${l.id}`, schema: MEGA_AUTHOR_SCHEMA,
         timeout_ms: (turnS + 900) * 1000, timeout_marker: true, max_retries: 1 });
@@ -3025,8 +3040,6 @@ const MEGA_STRATEGY = {
     return '';
   },
   stop: () => megaLanes.length > 0 && megaLanes.every((l) => l.closed),
-  // Finalist: the best verified heads are measured again with twice the pairs; the first that passes the
-  // same gate is fast-forwarded into CANONICAL, and the lane's own Report and Validate run on it.
   afterLoop: async () => {
     await Promise.all(megaSeedChecks);
     const out = await MEGA_STRATEGY.deliver();
@@ -3068,15 +3081,8 @@ const MEGA_STRATEGY = {
       if (megaDeadline && (await megaLeft('mega-final')) < 600) break;
       const g = pre && head === pre.head ? pre.g : await megaFinalGate(l, head);
       if (!g.pass) { log(`Mega final: ${l.id} ${head.slice(0, 7)} fails (${g.why}).`); continue; }
-      // Authors may return short shas; only the deliverable (the editable paths) is shipped.
-      // (no `git apply --allow-empty`: git < 2.35 rejects the flag, so an empty diff is skipped instead)
-      const ship = ed ? `D=$(mktemp) && ${megaDelivDiff(`git -C ${CANONICAL}`, 'HEAD', '"$H"')} > $D && ` +
-        `{ [ ! -s $D ] || git -C ${CANONICAL} apply --index $D; } && ` +
-        `git -C ${CANONICAL} commit -q --allow-empty -m "mega: ${l.id} $H (editable paths)"`
-        : `git -C ${CANONICAL} merge -q --ff-only "$H"`;
-      const r = await megaRun(`H=$(git -C ${l.tree} rev-parse --verify ${head}^{commit}) && ` +
-        `git -C ${CANONICAL} fetch -q ${l.tree} '+refs/heads/*:refs/mega/${l.id}/*' && ${ship} && ` +
-        `git -C ${CANONICAL} rev-parse HEAD`, `mega:install ${l.id}`);
+      const r = await megaRun(`${megaShip(CANONICAL, l, head)} && git -C ${CANONICAL} rev-parse HEAD`,
+        `mega:install ${l.id}`);
       if (!r || !r.ok) { log(`Mega final: installing ${l.id} failed: ${r && r.out}`); continue; }
       cumulative = g.score; bestPerCase = g.per_case;
       finalWinner = { id: l.id, source: `lane ${l.id}`, geomean: g.score, per_case: g.per_case };

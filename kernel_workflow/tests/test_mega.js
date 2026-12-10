@@ -20,7 +20,7 @@ function sandbox(opts = {}) {
   const agentT = async (prompt, o) => {
     calls.push({ label: o.label, prompt });
     const key = Object.keys(replies).find((k) => o.label.startsWith(k));
-    const r = key ? replies[key] : null;
+    const r = key ? replies[key] : o.label.startsWith('mega:stage') ? { ok: true, out: 'staged' } : null;
     return typeof r === 'function' ? r(prompt, o) : r;
   };
   const env = new Function('A', 'agentT', 'opts', `
@@ -40,7 +40,7 @@ function sandbox(opts = {}) {
     const secondsLeft = async () => (opts.clock && opts.clock.length ? opts.clock.shift() : Infinity);
     const bench = opts.bench || null, analysis = opts.analysis || null;
     ${block}
-    return { MEGA_STRATEGY, warm_start, deadline: () => megaDeadline, setSeeds: (x) => { megaKbSeeds = x; }, megaGate, megaEditable, megaDelivDiff, megaCalibrated, megaFloorPct, setFloor: (x) => { megaFloor = x; }, roleAgent, lanes: () => megaLanes, ladder: () => megaLadder, setLadder: (x) => { megaLadder = x; },
+    return { MEGA_STRATEGY, warm_start, deadline: () => megaDeadline, setSeeds: (x) => { megaKbSeeds = x; }, megaGate, megaEditable, megaDelivDiff, megaShip, megaCalibrated, megaFloorPct, setFloor: (x) => { megaFloor = x; }, roleAgent, lanes: () => megaLanes, ladder: () => megaLadder, setLadder: (x) => { megaLadder = x; },
       setBase: (b) => { megaBaseLaunches = b; }, state: () => ({ cumulative, finalWinner }) };
   `);
   const logs = [];
@@ -171,6 +171,16 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const vc = v.calls.filter((c) => c.label.startsWith('mega:verify'));
   ok(vc.length === 1 && lane.score > 1.15 && lane.verified_head === 'h2', 'only the head above the best is verified, once, and recorded');
   ok(v.ladder()[3] && v.ladder()[3].head === 'h2' && v.ladder()[3].beats, 'a verified head takes its rung of the fusion ladder');
+  ok(v.calls.some((c) => c.label === 'mega:stage a' && /git clone -q \/e\/workspace \/e\/staged\/a_h2 && H=.*rev-parse --verify h2/.test(c.prompt)),
+    'a passing head is staged at once with the final install command');
+  const st = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 14000, 13000], args: { target_guards: 't64', mega_turn_s: 7000 },
+    replies: { 'mega:calibrate': CAL, 'mega:verify': good(), 'mega:stage': { ok: false, out: 'error: patch does not apply' },
+      'mega:author': auth([['h1', 1.003], ['h2', 1.2], ['h2', 1.2]]) } });
+  await st.MEGA_STRATEGY.beforeRound(1);
+  const sl = { id: 'a', tree: '/e/lanes/a', head: 'h0', attempts: 0 };
+  await st.MEGA_STRATEGY.author(1, { lane: sl, goal: 'g' });
+  ok(!sl.score && !Object.keys(st.ladder()).length && st.logs.some((m) => /deliverable does not install/.test(m)),
+    'a head whose deliverable does not install is no result, found at its first verify');
   const fz = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 14000, 13000], args: { target_guards: 't64', mega_turn_s: 7000 },
     replies: { 'mega:calibrate': CAL, 'mega:verify': (prompt) => (/"CAND_HEAD":"f1"/.test(prompt)
       ? { ...good(), pairs: [...pairs('t64', 208, 219), ...pairs('t32', 170, 180)], launches: [{ case: 't64', base: 8, cand: 1 }] } : good()),
@@ -262,7 +272,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   await ab.MEGA_STRATEGY.beforeRound(1);
   await ab.MEGA_STRATEGY.afterLoop();
   const fc = ab.calls.find((c) => c.label === 'mega:final a');
-  ok(/scripts\/mega_ab\.py --cand-tree \/t --cand-head h1abcdef --perf 'python3 scripts\/task_runner\.py performance'/.test(fc.prompt) &&
+  ok(/scripts\/mega_ab\.py --cand-tree \/t --cand-head h1abcdef .*--perf 'python3 scripts\/task_runner\.py performance'/.test(fc.prompt) &&
     !ab.calls.some((c) => c.label.startsWith('mega:verify')) && ab.state().finalWinner && Math.abs(ab.state().cumulative - 208 / 150) < 1e-9,
     'the finalist is measured by the fixed script, not an agent report');
   const abv = sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 14000, 13000], args: { target_guards: 't64', mega_turn_s: 7000 },
@@ -277,6 +287,8 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
     abv.calls.some((c) => c.label.startsWith('mega:ab') && /mega_ab\.py .*--pairs 4 /.test(c.prompt)),
     'with the fixed script, verify is timed by it on the deliverable; the agent adds launches, replay and rules');
   await abv.MEGA_STRATEGY.afterLoop();
+  ok(abv.calls.some((c) => c.label.startsWith('mega:author') && /"AB_CMD":"[^"]*mega_ab\.py --cand-tree \/e\/lanes\/a --cand-head HEAD [^"]*--pairs 2 --nulls 0 --brief/.test(c.prompt)),
+    'with the fixed script the author measures with it too (HEAD, 2 pairs, a short summary)');
   const afc = abv.calls.filter((c) => c.label.startsWith('mega:final'));
   ok(afc.length === 1 && /--pairs 4 /.test(afc[0].prompt) && abv.state().finalWinner && abv.state().finalWinner.id === 'a',
     'a head the script timed at verify gets only its pairs again at the final, pooled with them (MoE 12-10: 2x took 1 h)');
@@ -393,6 +405,19 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   await df.MEGA_STRATEGY.beforeRound(1); await df.MEGA_STRATEGY.plan(1, 99, { left: 40000 });
   ok(!df.calls.some((c) => c.label === 'mega:cards') && !/KNOWLEDGE|CARDS/.test(df.calls.find((c) => c.label === 'mega:plan r1').prompt),
     'only this operator\'s stored versions are used (seed lanes); no prose knowledge is passed');
+
+  console.log('# delivery: the ship command on real git trees');
+  {
+    const { execSync } = require('child_process'), os = require('os');
+    const T = fs.mkdtempSync(path.join(os.tmpdir(), 'mega-ship-')), sh = (c) => execSync(c, { cwd: T, shell: '/bin/bash' }).toString();
+    const id = '-c user.name=t -c user.email=t@t';
+    sh(`mkdir -p c/k && echo base > c/k/a.py && echo x > c/dev.txt && cd c && git init -q && git add -A && git ${id} commit -qm base`);
+    sh(`git clone -q c lane && cd lane && echo fast > k/a.py && echo new > k/b.hip && echo dev > dev.txt && git add -A && git ${id} commit -qm lane`);
+    const sp = sandbox({ analysis: { modifiable_files: ['k/a.py'] } });
+    sh(`git clone -q c s && ${sp.megaShip(`${T}/s`, { id: 'a', tree: `${T}/lane` }, 'HEAD')}`);
+    ok(sh('cat s/k/a.py s/k/b.hip s/dev.txt') === 'fast\nnew\nx\n', 'staging ships the editable file and a file added beside it, not dev files');
+    fs.rmSync(T, { recursive: true, force: true });
+  }
 
   console.log('# headroom: share of the floor');
   const hr = sandbox({ base: [{ name: 'm64', latency_ms: 0.16 }] });
