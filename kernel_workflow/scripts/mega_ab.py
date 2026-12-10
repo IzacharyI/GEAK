@@ -13,6 +13,9 @@ changed files are listed, not measured), runs the correctness command there (exi
 then alternates base/cand performance runs in ABBA order plus base/base null pairs, parses every timing line of
 the UT's own output with --regex (default: the region UT's 'Perf: <ms> ms (<case>)'), and prints one JSON line
 followed by 'SUM <n>', a checksum of that line the lane recomputes, so a transcription can not alter a number.
+With --launch CMD (the task's own launch count, e.g. 'bash scripts/count_kernels.sh') and --launch-regex (groups
+'case' and 'n'; the largest n per case over the ranks) both trees' device launches per call per rank are counted
+here too ('launches': {case, base, cand}), not reported by an agent.
 --brief prints a few lines instead (an author's own measure with the judge's script): correctness, precision, files
 outside the deliverable, and per case the median base/cand ratio over the pairs.
 
@@ -43,6 +46,13 @@ def times(out, rx):
     return t
 
 
+def launches(out, rx):
+    got = {}
+    for m in rx.finditer(out):
+        got[m.group('case')] = max(got.get(m.group('case'), 0), int(m.group('n')))
+    return got
+
+
 def errs(out, rxs):
     got = {}
     for name, rx in rxs:
@@ -54,6 +64,8 @@ def errs(out, rxs):
 
 def brief(res):
     out = [f"head {res['cand_head'][:12]}  correctness {res['correctness']}"]
+    for r in res['launches']:
+        out.append(f"launches {r['case']}: cand {r['cand']} base {r['base']}")
     for r in res['accuracy']:
         out.append(f"error {r['case']} {r['output']}: cand {r['cand']} base {r['base']}")
     if res['outside_deliverable']:
@@ -82,6 +94,8 @@ def main():
     ap.add_argument('--base-rev', default='', help='commit the candidate grew from (the canonical tree head)')
     ap.add_argument('--only', default='', help='comma pathspecs of the deliverable (editable files); the rest stays at --base-rev')
     ap.add_argument('--err', action='append', default=[], help="NAME=REGEX with groups 'case' and 'err' (repeatable)")
+    ap.add_argument('--launch', default='', help='command printing device launches per call per rank')
+    ap.add_argument('--launch-regex', default=r'M=(?P<case>\S+?): (?P<n>\d+) kernels')
     ap.add_argument('--brief', action='store_true', help='a short summary instead of the JSON line')
     a = ap.parse_args()
     err_rx = [(e.split('=', 1)[0], re.compile(e.split('=', 1)[1], re.M)) for e in a.err]
@@ -122,6 +136,12 @@ def main():
                 res['errors'].append('base correctness: ' + bout[-1000:])
             res['accuracy'] = [{'case': c, 'output': n, 'base': base_e.get((c, n)), 'cand': v}
                                for (c, n), v in sorted(cand.items())]
+    if a.launch and res['correctness'] != 'fail':
+        lrx = re.compile(a.launch_regex, re.M)
+        n = {arm: launches(run(a.launch, d, a.timeout)[1], lrx) for arm, d in (('base', base), ('cand', a.scratch))}
+        res['launches'] = [{'case': c, 'base': n['base'].get(c), 'cand': v} for c, v in sorted(n['cand'].items())]
+        if not res['launches']:
+            res['errors'].append('launch count: no line matched --launch-regex')
     if res['correctness'] != 'fail':
         for i in range(a.pairs):
             order = [('base', base), ('cand', a.scratch)]

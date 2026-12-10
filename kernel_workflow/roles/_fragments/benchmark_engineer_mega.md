@@ -8,7 +8,9 @@ performance and correctness commands as they run from a workspace root with no l
 that carries this tree's own time per case (for a UT that times a baseline and a candidate itself, the candidate's). If the correctness output prints each output's error against an independent reference
 (not against the baseline's output), add `ab_err` ({output name: Python regex with groups `case` and `err` matching
 those lines}, e.g. `{"logits": "case=(?P<case>\\S+).*logits=(?P<err>[0-9.e-]+)"}`) and `ab_err_tol` (the task's
-error tolerance): precision is then judged in code. The positive control runs separately (PHASE=calibrate).
+error tolerance): precision is then judged in code. Add `ab_launch_cmd`, the command that prints the launches per
+call per rank (e.g. the task's `bash scripts/count_kernels.sh`), and, unless it prints `M=<case>: <n> kernels`,
+`ab_launch_regex` (groups `case` and `n`): launches are then counted in code. The positive control runs separately (PHASE=calibrate).
 
 ## PHASE=calibrate
 

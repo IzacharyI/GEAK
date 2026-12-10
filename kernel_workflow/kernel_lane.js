@@ -2753,7 +2753,7 @@ async function megaCheck(l, head, round) {
     const v = ab && ab.correctness === 'pass' &&
       await megaVerify(l, head, out, 0, `mega:verify r${round} ${l.id}`, true);
     ver = ab && { ...(v || {}), correctness: v ? ab.correctness : 'fail', pairs: ab.pairs, null_pairs: ab.null_pairs,
-      accuracy: ab.accuracy };
+      accuracy: ab.accuracy, ...((ab.launches || []).length ? { launches: ab.launches } : {}) };
   } else {
     ver = await megaVerify(l, head, out, MEGA_PAIRS, `mega:verify r${round} ${l.id}`);
     if (ver && megaErrArgs()) ver.accuracy = ((await megaChecked(ver.error_check_out, `${out}/err.out`, l.id)) || {})
@@ -2771,7 +2771,6 @@ async function megaCheck(l, head, round) {
   if (g.pass && megaScripted()) megaAb[head] = ver;   // the final tops it up
   log(`Mega r${round}: ${l.id} ${head.slice(0, 7)} author ${l.sent}x, ` +
     `verify ${g.score ? g.score.toFixed(4) : '-'}x ${g.pass ? 'PASS' : `fail (${g.why})`}.`);
-  // launches per call per rank
   const n = Math.max(0, ...(ver && ver.launches || []).map((x) => megaLaunch(x.cand) || 0)) || null;
   if (g.valid && n && !(megaLadder[n] && megaLadder[n].score >= g.score)) {
     megaLadder[n] = { lane: l.id, head, score: g.score, beats: g.pass, per_case: g.per_case };
@@ -2788,7 +2787,8 @@ const megaErrCmd = (l, head, out) => `mkdir -p ${out} && ${megaAbCmd(l.tree, hea
   `--perf true --correct ${shq(bench.ab_correct_cmd)} --pairs 0 --nulls 0`)} | tee ${out}/err.out`;
 function megaVerify(lane, head, outDir, pairs, label, timed = false) {
   return agentT(roleAgent('verify_engineer', 'verify', `Measure lane ${lane.id} at ${head}.`, {
-    ...(timed ? { TIMED_BY_SCRIPT: 'true' } : megaErrArgs() ? { ERROR_CHECK: megaErrCmd(lane, head, outDir) } : {}),
+    ...(timed ? { TIMED_BY_SCRIPT: bench.ab_launch_cmd ? 'true, launches counted' : 'true' }
+      : megaErrArgs() ? { ERROR_CHECK: megaErrCmd(lane, head, outDir) } : {}),
     TASK, CAND_TREE: lane.tree, CAND_HEAD: head, BASELINE_TREE: `${EVAL_DIR}/baseline`, PAIRS: pairs,
     OUTPUT_DIR: outDir, TARGET_GUARDS, BASELINE_PER_CASE, GPU_ID: megaGpus(),
     GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob), SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, EDITABLE: megaEditable(),
@@ -2811,8 +2811,10 @@ const megaUnread = (j) => { if (!j || j.correctness !== 'pass' || (j.pairs || []
 const megaAbCmd = (tree, head, scratch, args) => `cd ${EVAL_DIR}/baseline && GEAK_GPU_RUN_TIMEOUT=7200 ` +
   `bash ${WORKFLOW_DIR}/scripts/gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/scripts/mega_ab.py ` +
   `--cand-tree ${tree} --cand-head ${head} --scratch ${scratch}${megaOnly()}${megaErrArgs()} ${args}`;
+const megaOpt = (flag, v) => (v ? ` ${flag} ${shq(v)}` : '');
 const megaTimed = () => `--perf ${shq(bench.ab_perf_cmd)} --correct ${shq(bench.ab_correct_cmd || '')}` +
-  `${bench.ab_regex ? ` --regex ${shq(bench.ab_regex)}` : ''}`;
+  megaOpt('--regex', bench.ab_regex) + megaOpt('--launch', bench.ab_launch_cmd) +
+  (bench.ab_launch_cmd ? megaOpt('--launch-regex', bench.ab_launch_regex) : '');
 async function megaScript(l, head, out, pairs, label) {
   const cmd = megaAbCmd(l.tree, head, `${out}/ab`, `${megaTimed()} --pairs ${pairs}`);
   const r = await megaRun(`mkdir -p ${out} && ${cmd} | tee ${out}/ab.out`, label);

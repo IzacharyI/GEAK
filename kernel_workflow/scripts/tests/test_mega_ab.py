@@ -51,3 +51,11 @@ def test_brief_is_a_few_lines(tmp_path):
     assert out[0].endswith('correctness pass')
     assert out[1] == 'not measured (outside the deliverable): note.txt'
     assert out[2] == 'm64: 2.0000x over 2 pairs (min 2.0000)' and len(out) == 3
+
+
+def test_launches_are_counted_on_both_trees(tmp_path):
+    base, lane, rev = task(tmp_path)
+    count = ('python3 -c "import pathlib; n = 13 if pathlib.Path(\'k/ms.txt\').read_text().startswith(\'2\') else 1; '
+             'print(\'rank 0 M=64: %d kernels\' % n); print(\'rank 1 M=64: %d kernels\' % (n - 1))"')
+    out = run(base, lane, rev, tmp_path, '--launch', count, '--brief').strip().split('\n')
+    assert 'launches 64: cand 1 base 13' in out
