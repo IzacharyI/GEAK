@@ -10,6 +10,6 @@ The number you report comes from `AB_CMD` (the verifier's own script). This is f
    candidate that runs the base path. Check the launch count and that the candidate code ran when a gain is large.
 4. A UT launch has a fixed cost (on the MoE EP8 UT: ~33 s to spawn the ranks, initialise the communication and
    build the weights, against ~1 s of timing; on the TP2 attention UT ~18 s of a ~22 s performance run), and every
-   run waits for the GPU lease. To compare many arms of one build, write your own in-process harness that reuses
-   the UT's own setup and timing functions, keeps the ranks alive and times the arms back to back; confirm the
-   winner with `AB_CMD`.
+   run waits for the GPU lease. `DEV_CMD <tree> [<tree> ...]`, when given, times trees back to back with the ranks
+   kept alive (checked against the UT); otherwise write such a harness from the UT's own setup and timing. Confirm
+   the winner with `AB_CMD`.

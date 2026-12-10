@@ -303,6 +303,26 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   ok(lb.ladder()[2] && !lb.ladder()[1] && lb.calls.some((c) => c.label.startsWith('mega:ab') && /--launch 'bash scripts\/count_kernels\.sh'/.test(c.prompt)) &&
     /launches counted/.test(lb.calls.find((c) => c.label.startsWith('mega:verify')).prompt),
     'launches come from the script\'s count, not the verifier\'s report');
+  const tool = (strictOut, devOut, verdict) => sandbox({ deadline: 1, clock: [99999, 20000, 18000, 16000, 14000, 13000],
+    args: { target_guards: 't64', mega_turn_s: 7000 }, base: [{ name: 't64', latency_ms: 0.2 }],
+    bench: { ab_perf_cmd: 'p', ab_correct_cmd: 'c', ab_strict_cmd: 'python3 h/strict.py', strict_mutant_tree: '/e/mut', dev_cmd: 'h/dev' },
+    replies: { 'mega:calibrate': CAL, 'mega:tools strict': { ok: true, out: strictOut }, 'mega:tools dev': { ok: true, out: devOut },
+      'mega:ab': { ok: true, out: `${verdict}\nSUM ${[...verdict].reduce((x, c) => (x + c.charCodeAt(0)) % 1000000007, 0)}` },
+      'mega:verify': { ...good(), pairs: [] }, 'mega:author': auth([['h1', 1.003], ['h2', 1.3], ['h2', 1.3], ['h2', 1.3]]) } });
+  const run1 = async (t) => { await t.MEGA_STRATEGY.beforeRound(1); const x = { id: 'a', tree: '/t', head: 'h0', attempts: 0 };
+    t.lanes().push(x); await t.MEGA_STRATEGY.author(1, { lane: x, goal: 'g' }); return x; };
+  const tok = tool('BASE_PASS\nMUTANT_FAIL', 'Perf: 0.201 ms (t64) /e/baseline\nPerf: 0.198 ms (t64) /e/baseline', abj);
+  await run1(tok);
+  const au = tok.calls.find((c) => c.label.startsWith('mega:author')).prompt;
+  ok(tok.calls.some((c) => c.label.startsWith('mega:ab') && /--strict 'python3 h\/strict\.py'/.test(c.prompt)) && /"DEV_CMD":"h\/dev"/.test(au),
+    'a strict check that passes the baseline and fails the planted mutant is used; a dev harness within 5% of the UT is handed out');
+  const tno = tool('BASE_PASS', 'Perf: 0.25 ms (t64) /e/baseline\nPerf: 0.25 ms (t64) /e/baseline', abj);
+  await run1(tno);
+  ok(!tno.calls.some((c) => /--strict/.test(c.prompt)) && !/DEV_CMD/.test(tno.calls.find((c) => c.label.startsWith('mega:author')).prompt),
+    'a strict check that misses the mutant, or a dev harness off the UT by 25%, is not used');
+  const sj = JSON.stringify({ ...JSON.parse(abj), correctness: 'fail', strict: 'fail' });
+  const sx = await run1(tool('BASE_PASS\nMUTANT_FAIL', '', sj));
+  ok(!sx.score, 'a head that fails the strict check is no result');
   const afc = abv.calls.filter((c) => c.label.startsWith('mega:final'));
   ok(afc.length === 1 && /--pairs 4 /.test(afc[0].prompt) && abv.state().finalWinner && abv.state().finalWinner.id === 'a',
     'a head the script timed at verify gets only its pairs again at the final, pooled with them (MoE 12-10: 2x took 1 h)');
@@ -463,7 +483,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const lines = frags.concat(path.join(WF, 'knowledge', 'mega', 'measure.md'))
     .reduce((n, f) => n + fs.readFileSync(f, 'utf8').split('\n').length, 0);
   ok(lines < 150, `role fragments + measure skill stay small (${lines} lines)`);
-  ok(block.split('\n').length < 545, `the mega block stays small (${block.split('\n').length} lines)`);
+  ok(block.split('\n').length < 575, `the mega block stays small (${block.split('\n').length} lines)`);
   ok(block.split('\n').every((l) => l.length <= 120), 'the mega block keeps lines within 120 characters');
 
   console.log(failed ? `\nFAIL: ${failed}` : '\nall passed');

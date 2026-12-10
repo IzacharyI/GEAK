@@ -2701,6 +2701,7 @@ function megaAccuracyFail(rows) {
 function megaGate(ver, pairsNeeded) {
   if (!ver) return { pass: false, why: 'no verify result' };
   if (says(ver.constraints, 'fail')) return { pass: false, why: 'task rule broken' };
+  if (says(ver.strict, 'fail')) return { pass: false, why: 'strict check (dirty buffers / other inputs)' };
   if (!says(ver.correctness, 'pass')) return { pass: false, why: 'correctness' };
   if (megaAccuracyFail(ver.accuracy)) return { pass: false, why: `precision ${megaAccuracyFail(ver.accuracy)}` };
   if (says(ver.graph_replay, 'fail')) return { pass: false, why: 'graph replay' };
@@ -2739,6 +2740,31 @@ const MEGA_VERIFY_SCHEMA = obj({ correctness: STR, constraints: STR, pairs: ROWS
   graph_replay: STR, error_check_out: STR, notes: STR }, ['correctness', 'pairs']);
 const megaState = () => ({ lanes: megaLanes, best: megaBest && megaBest.id, base_launches: megaBaseLaunches,
   ladder: megaLadder, floor: megaFloor });
+// The benchmark's own harness is used only once code has seen it work (beside round 1, one lease): the strict check
+// (dirty buffers between replays, other inputs or routing) passes the baseline and fails the benchmark's planted
+// mutant; the dev harness times the baseline twice within 5% of the UT. A tool that fails this is not handed out.
+let megaTools = null, megaStrict = '';
+const megaToolsOk = async () => (megaTools ? (await megaTools) || {} : {});
+async function megaCheckTools() {
+  const t = {}, b = bench || {}, rx = new RegExp(String(b.ab_regex || '^Perf: ([0-9.]+) ms \\((\\S+)\\)')
+    .replace(/\(\?P</g, '(?<'), 'gm');
+  const lock = `cd ${EVAL_DIR}/baseline && bash ${WORKFLOW_DIR}/scripts/gpu_lock.sh ${megaGpus()}`;
+  if (b.ab_strict_cmd && b.strict_mutant_tree) {
+    const r = await megaRun(`${lock} bash -c ${shq(`${b.ab_strict_cmd} >/dev/null 2>&1 && echo BASE_PASS; ` +
+      `cd ${b.strict_mutant_tree} && ${b.ab_strict_cmd} >/dev/null 2>&1 || echo MUTANT_FAIL`)}`, 'mega:tools strict');
+    t.strict = /BASE_PASS/.test(r && r.out) && /MUTANT_FAIL/.test(r && r.out);
+  }
+  if (b.dev_cmd) {
+    const r = await megaRun(`${lock} ${b.dev_cmd} ${EVAL_DIR}/baseline ${EVAL_DIR}/baseline`, 'mega:tools dev');
+    const got = [...String((r && r.out) || '').matchAll(rx)]
+      .map((m) => [m.groups ? m.groups.case : m[2], Number(m.groups ? m.groups.ms : m[1])]);
+    const ut = (c) => ((BASELINE_PER_CASE || []).find((x) => x && x.name === c) || {}).latency_ms;
+    t.dev = got.length >= 2 && got.every(([c, ms]) => ut(c) > 0 && Math.abs(ms / ut(c) - 1) <= 0.05);
+  }
+  if (t.strict) megaStrict = megaOpt('--strict', b.ab_strict_cmd);
+  log(`Mega: harness check: strict ${t.strict ?? 'none'}, dev ${t.dev ?? 'none'}.`);
+  return t;
+}
 // The positive control runs beside round 1 (25 of 34 min before the first author on MoE); a failed one accepts none.
 let megaCal = null;
 const megaCalOk = async () => !!megaCal && megaCalibrated(((await megaCal) || {}).positive_control);
@@ -2746,6 +2772,7 @@ const megaCalOk = async () => !!megaCal && megaCalibrated(((await megaCal) || {}
 // Independent measurement of one head; the gate decides. A later, lower result never replaces a higher one.
 async function megaCheck(l, head, round) {
   if (!(await megaCalOk())) return;
+  await megaToolsOk();
   const out = `${EVAL_DIR}/round_${round}/${l.id}/verify_${head.slice(0, 7)}`;
   let ver, ab = megaScripted() ? await megaScript(l, head, out, MEGA_PAIRS, `mega:ab r${round} ${l.id}`) : undefined;
   if (megaUnread(ab)) ab = undefined;
@@ -2753,7 +2780,7 @@ async function megaCheck(l, head, round) {
     const v = ab && ab.correctness === 'pass' &&
       await megaVerify(l, head, out, 0, `mega:verify r${round} ${l.id}`, true);
     ver = ab && { ...(v || {}), correctness: v ? ab.correctness : 'fail', pairs: ab.pairs, null_pairs: ab.null_pairs,
-      accuracy: ab.accuracy, ...((ab.launches || []).length ? { launches: ab.launches } : {}) };
+      accuracy: ab.accuracy, strict: ab.strict, ...((ab.launches || []).length ? { launches: ab.launches } : {}) };
   } else {
     ver = await megaVerify(l, head, out, MEGA_PAIRS, `mega:verify r${round} ${l.id}`);
     if (ver && megaErrArgs()) ver.accuracy = ((await megaChecked(ver.error_check_out, `${out}/err.out`, l.id)) || {})
@@ -2813,7 +2840,7 @@ const megaAbCmd = (tree, head, scratch, args) => `cd ${EVAL_DIR}/baseline && GEA
   `--cand-tree ${tree} --cand-head ${head} --scratch ${scratch}${megaOnly()}${megaErrArgs()} ${args}`;
 const megaOpt = (flag, v) => (v ? ` ${flag} ${shq(v)}` : '');
 const megaTimed = () => `--perf ${shq(bench.ab_perf_cmd)} --correct ${shq(bench.ab_correct_cmd || '')}` +
-  megaOpt('--regex', bench.ab_regex) + megaOpt('--launch', bench.ab_launch_cmd) +
+  megaOpt('--regex', bench.ab_regex) + megaOpt('--launch', bench.ab_launch_cmd) + megaStrict +
   (bench.ab_launch_cmd ? megaOpt('--launch-regex', bench.ab_launch_regex) : '');
 async function megaScript(l, head, out, pairs, label) {
   const cmd = megaAbCmd(l.tree, head, `${out}/ab`, `${megaTimed()} --pairs ${pairs}`);
@@ -2866,6 +2893,7 @@ const MEGA_STRATEGY = {
       } catch (e) { log('Mega: no state to resume.'); }
     }
     // Up to 3 calibration leases, pairs pooled: 4 null pairs on 8 ranks can set the noise alone (MoE v7, 12-05).
+    megaTools = megaTools || megaCheckTools();
     megaCal = megaCal || (async () => {
       const pool = { control_pairs_pct: [], null_pairs_pct: [] };
       for (let i = 1; i <= 3 && !(i > 1 && megaCalibrated(pool)); i++) {
@@ -2979,7 +3007,7 @@ const MEGA_STRATEGY = {
   author: async (round, d) => {
     const l = d.lane;
     const now = () => megaLeft(`mega-a${round}-${l.id}`);
-    const left0 = await now();
+    const left0 = await now(), tools = await megaToolsOk();
     let eng = null, turnLeft = left0, empty = false;
     const checks = [];
     for (let left = left0; ; left = await now()) {
@@ -2996,7 +3024,7 @@ const MEGA_STRATEGY = {
         BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score }, LADDER: megaLadder, TARGET_GUARDS,
         REGRESSION_FLOORS: MEGA_FLOORS, GPU_ID: megaGpus(), GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob),
         SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, BASELINE_PER_CASE, OUTPUT_DIR: `${EVAL_DIR}/round_${round}/${l.id}`,
-        ...(megaScripted() ? { AB_CMD: megaAuthorAb(l, round) } : {}),
+        ...(megaScripted() ? { AB_CMD: megaAuthorAb(l, round) } : {}), ...(tools.dev ? { DEV_CMD: bench.dev_cmd } : {}),
         codebase_context: `${EVAL_DIR}/codebase_context.md`,
       }), { phase: 'Optimize', label: `mega:author r${round} ${l.id}`, schema: MEGA_AUTHOR_SCHEMA,
         timeout_ms: (turnS + 900) * 1000, timeout_marker: true, max_retries: 1 });

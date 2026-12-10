@@ -16,6 +16,8 @@ followed by 'SUM <n>', a checksum of that line the lane recomputes, so a transcr
 With --launch CMD (the task's own launch count, e.g. 'bash scripts/count_kernels.sh') and --launch-regex (groups
 'case' and 'n'; the largest n per case over the ranks) both trees' device launches per call per rank are counted
 here too ('launches': {case, base, cand}), not reported by an agent.
+With --strict CMD (the benchmark's harder correctness check: dirty buffers between replays, other inputs or routing;
+exit 0 = pass) the candidate must also pass it ('strict').
 --brief prints a few lines instead (an author's own measure with the judge's script): correctness, precision, files
 outside the deliverable, and per case the median base/cand ratio over the pairs.
 
@@ -63,7 +65,8 @@ def errs(out, rxs):
 
 
 def brief(res):
-    out = [f"head {res['cand_head'][:12]}  correctness {res['correctness']}"]
+    out = [f"head {res['cand_head'][:12]}  correctness {res['correctness']}" +
+           (f"  strict {res['strict']}" if 'strict' in res else '')]
     for r in res['launches']:
         out.append(f"launches {r['case']}: cand {r['cand']} base {r['base']}")
     for r in res['accuracy']:
@@ -94,6 +97,7 @@ def main():
     ap.add_argument('--base-rev', default='', help='commit the candidate grew from (the canonical tree head)')
     ap.add_argument('--only', default='', help='comma pathspecs of the deliverable (editable files); the rest stays at --base-rev')
     ap.add_argument('--err', action='append', default=[], help="NAME=REGEX with groups 'case' and 'err' (repeatable)")
+    ap.add_argument('--strict', default='', help='a harder correctness command, exit 0 = pass')
     ap.add_argument('--launch', default='', help='command printing device launches per call per rank')
     ap.add_argument('--launch-regex', default=r'M=(?P<case>\S+?): (?P<n>\d+) kernels')
     ap.add_argument('--brief', action='store_true', help='a short summary instead of the JSON line')
@@ -136,6 +140,12 @@ def main():
                 res['errors'].append('base correctness: ' + bout[-1000:])
             res['accuracy'] = [{'case': c, 'output': n, 'base': base_e.get((c, n)), 'cand': v}
                                for (c, n), v in sorted(cand.items())]
+    if a.strict and res['correctness'] == 'pass':
+        rc, out = run(a.strict, a.scratch, a.timeout)
+        res['strict'] = 'pass' if rc == 0 else 'fail'
+        if rc != 0:
+            res['correctness'] = 'fail'
+            res['errors'].append('strict check: ' + out[-1500:])
     if a.launch and res['correctness'] != 'fail':
         lrx = re.compile(a.launch_regex, re.M)
         n = {arm: launches(run(a.launch, d, a.timeout)[1], lrx) for arm, d in (('base', base), ('cand', a.scratch))}

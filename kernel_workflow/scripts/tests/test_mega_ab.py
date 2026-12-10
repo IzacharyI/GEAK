@@ -59,3 +59,10 @@ def test_launches_are_counted_on_both_trees(tmp_path):
              'print(\'rank 0 M=64: %d kernels\' % n); print(\'rank 1 M=64: %d kernels\' % (n - 1))"')
     out = run(base, lane, rev, tmp_path, '--launch', count, '--brief').strip().split('\n')
     assert 'launches 64: cand 1 base 13' in out
+
+
+def test_strict_failure_fails_the_head(tmp_path):
+    base, lane, rev = task(tmp_path)
+    strict = 'python3 -c "import pathlib, sys; sys.exit(pathlib.Path(\'k/ms.txt\').read_text().startswith(\'1\'))"'
+    out = run(base, lane, rev, tmp_path, '--strict', strict, '--brief').strip().split('\n')
+    assert out[0].endswith('correctness fail  strict fail') and not any(' over ' in x for x in out)
