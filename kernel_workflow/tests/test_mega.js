@@ -158,6 +158,15 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const cpr2 = await cp.MEGA_STRATEGY.beforeRound(2);
   ok(calN === 2 && !(cpr2 && cpr2.stop), 'a calibration that one lease cannot separate is pooled with a second lease and passes (MoE v7, 12-05)');
 
+  let calM = 0;
+  const cm = sandbox({ replies: { 'mega:calibrate': () => ([
+    { positive_control: { control_pairs_pct: [7.67, -12.44, 3.44, 4.69], null_pairs_pct: [-16.4, 1.94, -2.6, -9.19] } },
+    { positive_control: { control_pairs_pct: [0.66, -6.97, -8.28, -5.88], null_pairs_pct: [0.35, 0.04, -0.5, 0.23] } },
+    { positive_control: { control_pairs_pct: [-5.82, -6.75, -5.61, -6.22], null_pairs_pct: [0.31, -0.42, -0.34, -0.53] } }][calM++]) } });
+  await cm.MEGA_STRATEGY.beforeRound(1);
+  const cm2 = await cm.MEGA_STRATEGY.beforeRound(2);
+  ok(calM === 2 && !(cm2 && cm2.stop), 'a clean later lease passes although a noisy first lease sinks the pool (MoE EP4 12-11: lease 2 alone)');
+
   console.log('# calibration beside round 1; verify inside the window, only above the best');
   const CAL = { positive_control: pc };
   const auth = (scores) => () => { const x = scores.shift(); return { lane_id: 'a', tree: '/e/lanes/a', head: x[0], correctness: 'pass', author_score: x[1] }; };

@@ -2918,20 +2918,24 @@ const MEGA_STRATEGY = {
     // Up to 3 calibration leases, pairs pooled: 4 null pairs on 8 ranks can set the noise alone (MoE v7, 12-05).
     megaTools = megaTools || megaCheckTools();
     megaCal = megaCal || (async () => {
+      // A lease passes alone or pooled with the earlier ones: a noisy first lease must not sink a clean later one
+      // (MoE EP4 12-11: lease 1 +4.1% / noise 17.7% on a shared box, lease 3 -5.8% / 4 of 4 below the null arm).
       const pool = { control_pairs_pct: [], null_pairs_pct: [] };
-      for (let i = 1; i <= 3 && !(i > 1 && megaCalibrated(pool)); i++) {
+      let last = null;
+      for (let i = 1; i <= 3 && !(i > 1 && (megaCalibrated(pool) || megaCalibrated(last))); i++) {
         const r = await agentT(roleAgent('benchmark_engineer', 'calibrate', 'Prove the measurement sees a change.', {
           WORKSPACE: `${EVAL_DIR}/baseline`, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: megaGpus(),
           POSITIVE_CONTROL: MEGA_CONTROL, TARGET_GUARDS, COMMANDMENT, ...(i > 1 ? { POOLED_SO_FAR: pool } : {}),
         }), { phase: 'Benchmark', label: i > 1 ? `mega:calibrate ${i}` : 'mega:calibrate',
           schema: obj({ positive_control: { type: 'object' } }, ['positive_control']) });
-        for (const k of Object.keys(pool)) pool[k].push(...((r && r.positive_control && r.positive_control[k]) || []));
-        if (!megaCalibrated(pool)) {
+        last = (r && r.positive_control) || null;
+        for (const k of Object.keys(pool)) pool[k].push(...((last && last[k]) || []));
+        if (!megaCalibrated(pool) && !megaCalibrated(last)) {
           log(`Mega: calibration ${i}: control median ${megaMedian(pool.control_pairs_pct.map(Number))}%, ` +
             `noise ${megaNoise(pool.null_pairs_pct.map(Number))}%; pooling another lease.`);
         }
       }
-      return { positive_control: pool };
+      return { positive_control: megaCalibrated(pool) || !megaCalibrated(last) ? pool : last };
     })();
     if (round === 1) await megaReadKb();
     if (round === 1 && megaKbSeeds.length && !megaLanes.some((l) => l.seed)) {   // stored versions, verified here
