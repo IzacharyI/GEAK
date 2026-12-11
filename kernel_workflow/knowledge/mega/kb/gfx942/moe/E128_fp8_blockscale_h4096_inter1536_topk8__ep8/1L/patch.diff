@@ -1,0 +1,2665 @@
+diff --git a/kernel_src/mega_moe.hip b/kernel_src/mega_moe.hip
+new file mode 100644
+index 0000000..d6bdac3
+--- /dev/null
++++ b/kernel_src/mega_moe.hip
+@@ -0,0 +1,2434 @@
++// mono lane: ONE persistent kernel per rank for the EP8 fp8 block-scale MoE layer (gfx942).
++//   front: topk+renorm, 1x128 fnuz fp8 quant, P2P push of each token row to its dest ranks'
++//          static [parity][src][token] receive slots + meta (ids, weights) to every rank, per-token flags
++//   per XCD x (experts 2x, 2x+1; blocks b%8==x): leader builds per-expert row lists from received ids,
++//          all XCD blocks gather rows into a cacheable A buffer, XCD-local join
++//   GEMM1 (+SiLU*up, fp8 1x32 requant) items, then GEMM2 items gated per expert (XCD-local counters),
++//   GEMM2 epilogue pushes weighted bf16 rows straight into the token owner's [t][k] slot;
++//   last GEMM2 item of an expert publishes per-(token,k) flags; owner sums 8 slots -> bf16 out.
++// All counters/flags are monotone (epoch = per-block launch count): graph-replay safe.
++#include <hip/hip_runtime.h>
++#include <torch/extension.h>
++#include <ATen/hip/HIPContext.h>
++#include <stdint.h>
++
++#define H 4096
++#define INTER 1536
++#define NLOC 16
++#define TOPK 8
++#define MAXT 128
++#define MAXROWS 1024
++#define NTH 256
++#ifndef RC
++#define RC 2
++#endif
++#define G1_STRIPS 48   // 1536 / 32
++#define G2_STRIPS 128  // 4096 / 32
++#ifndef SLEEP_SYS
++#define SLEEP_SYS 3
++#endif
++#ifndef SLEEP_L2
++#define SLEEP_L2 3
++#endif
++#ifndef XFIRST
++#define XFIRST 1
++#endif
++#ifndef TSW
++#define TSW 8
++#endif
++#define TS(i) do { if (a.ts && tid == 0) a.ts[b * TSW + (i)] = __builtin_amdgcn_s_memrealtime(); } while (0)
++
++typedef float f16v __attribute__((ext_vector_type(16)));
++typedef unsigned short bf16_t;
++
++struct Args {
++  const bf16_t* x; const float* logits; bf16_t* out;
++  const uint8_t* w1; const float* w1s; const uint8_t* w2; const float* w2s;
++  int M; int rank; int NB;
++  uint8_t* recv_x[8];  // [2][8][128][4096]
++  float* recv_s[8];    // [2][8][128][32]
++  int* meta[8];        // [2][8][128][16]
++  int* dflag[8];       // [8][128]
++  bf16_t* comb[8];     // [2][128][8][4096]
++  int* cflag[8];       // [128][8]
++  uint8_t* A1; float* A1s;    // [16][1024][4096], [16][32][1024]
++  uint8_t* act; float* acts;  // [16][1024][1536], [16][48][1024]
++  int* list; float* lw; int* cnt;  // [16][1024], [16][1024], [16]
++  unsigned* sync;  // cnt1 @0 (16, stride 32), cnt2 @512, xflag @1024 (8 stride 32), xbar @1280
++  unsigned* st;    // per block epoch
++  unsigned long long* ts;  // optional [G][8] phase timestamps (s_memrealtime)
++  uint8_t* hbuf;           // HELP: local mori-heap area (uncached) for the helper sets
++  int dbg;                 // debug controls (timing experiments only): bit0 = GEMM2 pushes to own rank
++};
++
++__device__ __forceinline__ float bf2f(bf16_t v) { return __uint_as_float(((unsigned)v) << 16); }
++__device__ __forceinline__ bf16_t f2bf(float f) {
++  unsigned u = __float_as_uint(f);
++  u += 0x7fff + ((u >> 16) & 1);
++  return (bf16_t)(u >> 16);
++}
++__device__ __forceinline__ unsigned ld_acq_sys(int* p) {
++  return (unsigned)__hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++}
++__device__ __forceinline__ void st_sys(int* p, int v) {
++  __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++}
++__device__ __forceinline__ unsigned ld_agent(unsigned* p) {
++  return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++}
++// same-XCD publication: stores are write-through to the XCD's L2; wait for their acks.
++__device__ __forceinline__ void xcd_release() { asm volatile("s_waitcnt vmcnt(0)" ::: "memory"); }
++// same-XCD acquire: invalidate this CU's vector L1 so later loads see L2.
++__device__ __forceinline__ void xcd_acquire() { asm volatile("buffer_inv sc0\n\ts_waitcnt vmcnt(0)" ::: "memory"); }
++
++__device__ __forceinline__ float c240(float v) { return fminf(fmaxf(v, -240.f), 240.f); }
++__device__ __forceinline__ unsigned pack4_fp8(float a, float b, float c, float d) {
++  a = c240(a); b = c240(b); c = c240(c); d = c240(d);
++  int r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
++  r = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
++  return (unsigned)r;
++}
++
++
++#define LDSZ 256
++__shared__ __attribute__((aligned(16))) float lds[LDSZ];
++
++// explicit global-address-space accesses (Args is passed by reference into noinline helpers -> generic pointers
++// would lower to FLAT ops whose vmcnt+lgkmcnt accounting forces s_waitcnt 0 before every use)
++// -> use raw buffer loads (vmcnt-only accounting) for every hot-loop load
++typedef unsigned v4u __attribute__((ext_vector_type(4)));
++typedef __amdgpu_buffer_rsrc_t rsrc_t;
++__device__ __forceinline__ rsrc_t mkrs(const void* p) {
++  const unsigned long long u = (unsigned long long)p;
++  const unsigned lo = __builtin_amdgcn_readfirstlane((unsigned)u), hi = __builtin_amdgcn_readfirstlane((unsigned)(u >> 32));
++  return __builtin_amdgcn_make_buffer_rsrc((void*)(((unsigned long long)hi << 32) | lo), (short)0, 0x7fffffff, 0x00020000);
++}
++__device__ __forceinline__ uint4 bld16(rsrc_t r, unsigned off) { v4u v = __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, 0); return make_uint4(v.x, v.y, v.z, v.w); }
++__device__ __forceinline__ float bldf(rsrc_t r, unsigned off) { return __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(r, off, 0, 0)); }
++__device__ __forceinline__ void stg16(void* p, uint4 v) { *(uint4*)(p) = v; }
++__device__ __forceinline__ void stgf(float* p, float v) { *p = v; }
++
++// ---------------------------------------------------------------- weight-streaming expert GEMMs (gemm_first body)
++// 16 CTAs per expert (both experts of an XCD on that XCD); CTA s owns GEMM1 features [96s, 96s+96) of gate and up
++// and GEMM2 output features [256s, 256s+256); ALL rows of the expert per pass (<=128 rows), weights read once.
++// GEMM1: fp8 MFMA 16x16x32 (C^T = W x X^T), x k-block staged in LDS, silu*up -> bf16 act (same XCD L2).
++// GEMM2: bf16 MFMA 16x16x16 with in-register fp8->bf16 weights (pre-scaled), weighted bf16 push to the owner.
++typedef float wf4 __attribute__((ext_vector_type(4)));
++typedef short ws4 __attribute__((ext_vector_type(4)));
++typedef float wf2 __attribute__((ext_vector_type(2)));
++typedef unsigned wu4 __attribute__((ext_vector_type(4)));
++typedef unsigned wu2 __attribute__((ext_vector_type(2)));
++#define WRC 128
++#define XROW 144
++#define NKB1 32
++#define NKS2 24
++#define W1_KB (4 * 6 * 64)
++#define W1_CTA (NKB1 * W1_KB)
++#define W2_KS (4 * 4 * 64)
++#define W2_CTA (NKS2 * W2_KS)
++#ifndef XX2
++#define XX2 0     // 1: G1 x register ring 2 k-blocks ahead (w1 stays 1 ahead), same registers (needs G1SC, XCP=0, WD1H=0)
++#endif
++#ifndef XH
++#define XH 0      // 1: G1 x k-block LDS store hoisted: after stage kb's barrier, store x(kb+1) (2-ahead x ring) into the other stg buffer,
++                  //    so the barrier no longer waits on a just-issued ds_write (needs XX2=0, XCP=0, KS=0, WD1H=0)
++#endif
++#if XH && (XX2 || XCP || KS || WD1H)
++#error "XH needs XX2=0 XCP=0 KS=0 WD1H=0"
++#endif
++#ifndef G1NOBAR
++#define G1NOBAR 0   // timing only: no LDS barrier in G1 stages kb >= 2 (races)
++#endif
++#ifndef G1HALF
++#define G1HALF 0    // timing only: G1 issues only the first 2 of 4 k-chunk MFMAs per k-block (1: dead w1/x loads dropped, 2: kept alive)
++#endif
++#ifndef SS2
++#define SS2 0       // 1: G1 passes with NG <= SS2N stage x of 2 k-blocks per LDS buffer (one barrier per 2 k-blocks, x loaded a super-stage ahead)
++#endif
++#ifndef NBR
++#define NBR 0       // 1: G1 passes with NBRLO <= NG <= 3 run barrier-free: 5 LDS x slots (x written 2 k-blocks ahead), per-slot wave counters
++#endif
++#ifndef NBRLO
++#define NBRLO 2
++#endif
++#ifndef SS4
++#define SS4 0       // 1 (with SS2): G1 passes with NG <= 2 stage 4 k-blocks of x per LDS buffer (one barrier per 4 k-blocks)
++#endif
++#ifndef SS2LO
++#define SS2LO 1     // SS2 applies to passes with SS2LO <= NG <= SS2N
++#endif
++#ifndef SS2N
++#define SS2N 4
++#endif
++#ifndef G2SS
++#define G2SS 0      // 1 (G2F8): G2 stages 2 act k-steps per LDS buffer row (64 B each in the 144 B row), one barrier per 2 k-steps
++#endif
++#ifndef G1ZB
++#define G1ZB 0      // timing only: G1 MFMAs run on a zero x operand (B), x loads/LDS reads kept
++#endif
++#ifndef G1NOSC
++#define G1NOSC 0    // timing only: G1 per-k-block partial added without the x/w1 block scales
++#endif
++#ifndef WD1H
++#define WD1H 0    // >0: G1 passes with NG >= NGD use a WD1H-deep w1/x register ring (WD1H-1 k-blocks ahead) instead of WNB1
++#endif
++#ifndef NGD
++#define NGD 4
++#endif
++#ifndef WNB1
++#define WNB1 2
++#endif
++#ifndef WNB2
++#define WNB2 2   // G2 register ring: 1 k-step ahead (2 and 3 ahead measured slower: register pressure / power)
++#endif
++#ifndef W2CV
++#define W2CV 1    // 1: w2 fp8 -> bf16 via v_cvt_pk_f32_fp8 + v_perm (2 VALU per 2 values, true values; act stored unscaled)
++#endif
++#if W2CV
++#undef W2ENC
++#define W2ENC 0
++#endif
++#ifndef W2ENC
++#define W2ENC 1   // 1: w2 bytes stored re-encoded (region.py lay 2) -> fp8->bf16 remap in 2.5 VALU per dword
++#endif
++#ifndef G2_FAST
++#define G2_FAST 1
++#endif
++#ifndef G2F8
++#define G2F8 1    // 1: GEMM1->GEMM2 intermediate as fp8 e4m3fnuz, one fp32 scale per (row, 96-feature G1 CTA block) = amax/240
++                  //    (stock quantises the intermediate per 1x128); GEMM2 runs fp8 MFMA 16x16x32 on the fp8 w2 (region.py lay 1),
++                  //    acc rescaled at every act-block (96) / w2-block (128) boundary (one per-lane factor per row group)
++#endif
++__device__ __forceinline__ int aperm(int f) {   // G2F8 act byte position of feature f: per 64-group, MFMA 16x16x32 lane order (k 8q..+7 | 32+8q..+7 -> 16q..16q+15)
++  const int k = f & 63;
++  return (f & ~63) | (((k & 31) >> 3) << 4) | ((k >> 5) << 3) | (k & 7);
++}
++#define ACT_PRE 0x1p100f
++#define APS ((G2_FAST && !W2CV) ? ACT_PRE : 1.0f)   // act stored pre-scaled by 2^100 when G2_FAST (exact)
++__shared__ __attribute__((aligned(16))) uint8_t stg[2][WRC * XROW];
++__shared__ unsigned nbc[8];   // NBR: per-slot x arrival counters (waves)
++__shared__ float stsc[2][WRC];
++#ifndef G1SC
++#define G1SC 1     // 1: G1 x block scales of all rows of the pass loaded once (coalesced 128 B per row) into LDS
++#endif
++#if G1SC
++__shared__ float sxs[WRC * 33];
++#endif
++__shared__ float sw1[24 * 32];
++__shared__ float sw2[32 * 12];
++#ifndef THR1
++#define THR1 0    // >0: G1 k-block stages of light experts (ng <= THRNG-1 + M/64 rule) sleep THR1 (x64 clk) each (timing experiment)
++#endif
++#ifndef THRNG
++#define THRNG 2
++#endif
++#ifndef G2U
++#define G2U 2     // >0: G2 k-step loop body = G2U x WNB2 steps (0: old peeled form, whose loop back-edge copies forced vmcnt(0) each 2 steps)
++#endif
++#ifndef G2RT
++#define G2RT 1    // 1: G2 per-k-block rescale ratio sw2[kb-1]/sw2[kb] precomputed in LDS (no in-loop division)
++#endif
++#if G2RT
++__shared__ float sw2r[32 * 12];
++#endif
++__shared__ unsigned long long s_dst[WRC];
++__shared__ unsigned long long s_cfl[8];     // FLG: peer cflag bases (flag loop reads codes from LDS)   // EPIC: per-row push destination (comb slot of the owner, slice 0)
++
++__device__ __forceinline__ rsrc_t mkrsn(const void* p, int nbytes) {
++  const unsigned long long u = (unsigned long long)p;
++  const unsigned lo = __builtin_amdgcn_readfirstlane((unsigned)u), hi = __builtin_amdgcn_readfirstlane((unsigned)(u >> 32));
++  return __builtin_amdgcn_make_buffer_rsrc((void*)(((unsigned long long)hi << 32) | lo), (short)0, __builtin_amdgcn_readfirstlane(nbytes), 0x00020000);
++}
++template <int AUX = 0>
++__device__ __forceinline__ wu4 wld4(rsrc_t r, int voff, int soff) {
++  return __builtin_bit_cast(wu4, __builtin_amdgcn_raw_buffer_load_b128(r, voff, soff, AUX));
++}
++__device__ __forceinline__ float wld1(rsrc_t r, int voff, int soff) {
++  return __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(r, voff, soff, 0));
++}
++__device__ __forceinline__ uint32_t bf16_pack(float lo, float hi) {
++  uint32_t x = __float_as_uint(lo), y = __float_as_uint(hi);
++  x += 0x7FFFu + ((x >> 16) & 1u);
++  y += 0x7FFFu + ((y >> 16) & 1u);
++  return __builtin_amdgcn_perm(y, x, 0x07060302u);
++}
++__device__ __forceinline__ uint32_t bf16_pack_fast(float lo, float hi) {
++  return __builtin_amdgcn_perm(__float_as_uint(hi) + 0x8000u, __float_as_uint(lo) + 0x8000u, 0x07060302u);
++}
++__device__ __forceinline__ float silu_mul(float g, float u) { return g / (1.0f + __expf(-g)) * u; }
++__device__ __forceinline__ void lds_sync() {
++  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
++  __builtin_amdgcn_s_barrier();
++  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
++}
++__device__ __forceinline__ long as_long(uint32_t lo, uint32_t hi) { return (long)(((unsigned long)hi << 32) | lo); }
++template <int N> struct IC { static constexpr int value = N; };
++#ifndef PCL
++#define PCL 0      // 1: first-pass G1 row codes loaded with the expert counts right after the list flag
++#endif
++#ifndef TSCLK
++#define TSCLK 0    // timing: non-token GEMM CTAs record s_memtime at G1 start (slot 7) and G2 start (slot 1)
++#endif
++#ifndef XCP
++#define XCP 0      // 1: G1 x k-blocks >= KC0 from a per-expert L2 copy made by the expert's 16 CTAs (2 k-blocks each)
++#endif
++#define KC0 4      // XCP: k-blocks 0..3 always from the slots (copies are counted at stage 1, gated at stage 3)
++#ifndef W1E
++#define W1E 1      // 1: the first G1 w1 k-block loads are issued before the list wait (kernel body), not at the pass start
++#endif
++#ifndef ROTK
++#define ROTK 0     // 1: each CTA walks its k-blocks (G1) / k-steps (G2) from a per-CTA rotated start (spreads concurrent addresses)
++#endif
++#ifndef XCH
++#define XCH 0      // timing only: G1 reads x from the cached A1 buffer (garbage values)
++#endif
++#if G2RT && ROTK
++#error "G2RT assumes ROTK == 0"
++#endif
++__device__ __forceinline__ int rot1_of(int e, int s) { return ROTK ? ((2 * s + (e & 1)) & 31) : 0; }
++__device__ __forceinline__ int rot2_of(int e, int s) { return ROTK ? 2 * ((s + 6 * (e & 1)) % 12) : 0; }
++__device__ __forceinline__ int k1p(int kb, int r) { return (kb + r) & 31; }
++__device__ __forceinline__ int k2p(int ks, int r) { const int v = ks + r; return v >= 24 ? v - 24 : v; }
++
++// part 1: GEMM1 for all rows of expert e (R rows), act -> a.act (bf16 [e][1024][1536]); G2 weights prefetched into wc
++#ifndef DIRECTX
++#define DIRECTX 1   // 2: the expert's 16 G1 CTAs first gather its rows into A1 (L2-cached), per-expert join
++#endif
++#ifndef GATM
++#define GATM 0      // DIRECTX=2 only when M >= GATM
++#endif
++#ifndef G1HIT
++#define G1HIT 0
++#endif
++#ifndef SB1
++#define SB1 1
++#endif
++#ifndef SB2
++#define SB2 0
++#endif
++#ifndef G1CO
++#define G1CO 1     // 1: G1 x k-block loads coalesced (8 lanes per 128 B row segment) instead of 2 lanes x 4 strided 16 B
++#endif
++#ifndef G2CO
++#define G2CO 1     // 1: same for the G2 act loads
++#endif
++#ifndef SB1MIN
++#define SB1MIN 1   // SB1 applies to G1 passes with NG >= SB1MIN row groups
++#endif
++#ifndef GC4
++#define GC4 4      // G1 row groups per MFMA batch when NG == 4
++#endif
++#ifndef G1N5
++#define G1N5 1    // 1: G1 passes with 5 / 7 row groups get their own instantiation (were run as 6 / 8: one empty 16-row MFMA group); in-process 1.003/1.002/1.009 on a63eeac (NG5 G1 81.6 -> 72.7 us at M=128)
++#endif
++#ifndef LR
++#define LR 3      // bit0: G1 x / bit1: G2 act k-chunk loads + LDS stores only for the 32-row chunks the pass's NG groups need (were always 4 = 128 rows)
++#endif
++#ifndef G2HIT
++#define G2HIT 0
++#endif
++#ifndef G2NOACT
++#define G2NOACT 0
++#endif
++#ifndef G2NOBAR
++#define G2NOBAR 0
++#endif
++#ifndef JR
++#define JR 1      // 1: w2 prologue loads after the G1 act stores; join release waits vmcnt(12) instead of 0
++#endif
++#define JRCNT_(x) #x
++#define JRSTR(x) JRCNT_(x)
++#if WNB2 == 4
++#define JRCNT 12
++#elif WNB2 == 6
++#define JRCNT 20
++#elif WNB2 == 8
++#define JRCNT 28
++#elif WNB2 == 3
++#define JRCNT 8
++#elif WNB2 == 2
++#define JRCNT 4
++#endif
++#ifndef JA
++#define JA 1      // 1: join acquire = buffer_inv sc0 only (no trailing vmcnt(0) drain)
++#endif
++#ifndef JW
++#define JW 0      // n>0: the last n CTAs of an expert to finish GEMM1 skip the w2 L2 warm
++#endif
++#define WNBM (WD1H > WNB1 ? WD1H : WNB1)
++#ifndef XP
++#define XP 0      // >0: per-call expert->XCD pairing: every XCD leader counts all 16 local experts' rows and applies up to XP greedy
++#endif            //     swaps (heaviest XCD <-> lightest XCD) of the default pairs (2x, 2x+1); moved CTAs reload scales / first w1 k-block
++#ifndef XPT
++#define XPT 1     // XP: a swap must cut the larger of the two XCD loads by >= XPT (cost units)
++#endif
++#ifndef XPC
++#define XPC 0     // XP cost of an expert: 0 rows, 1 rows + XPW * 16-row groups
++#endif
++#ifndef XPW
++#define XPW 8
++#endif
++#ifndef KS
++#define KS 0      // 1: G1 K-split of each XCD's heavier expert: its 16 CTAs run k-blocks [0, 32-KSH), the 6 idle CTAs of the XCD
++#endif            //    run k-blocks [32-KSH, 32) of its slices (s = h, h+6, h+12) and hand fp32 partial sums over L2
++#ifndef KSH
++#define KSH 6     // k-blocks taken by the helpers (even, 4..28)
++#endif
++#ifndef KSR
++#define KSR 0     // 1: split only when the heavier expert has more 16-row groups than the lighter one
++#endif
++#ifndef KSMIN
++#define KSMIN 0   // split only when M >= KSMIN
++#endif
++#ifndef KSNG
++#define KSNG 1    // split only when the heavier expert has >= KSNG row groups (KSNG + KSN2 at M >= 128)
++#endif
++#ifndef KSN2
++#define KSN2 0
++#endif
++#if KS && WD1H
++#error "KS assumes WD1H == 0"
++#endif
++#define KSP_BYTES (24 * 256 * 16)   // per (e, s) partial: [t 3][g 8][tid 256] float4 (in the unused A1 buffer)
++#define KSF_OFF 3072               // per (e, s) helper-done epoch flags in a.sync
++__device__ __forceinline__ void ws_g1(const Args& a, const int e, const int s, const int R, const unsigned par, const unsigned tgt, const int (&pcl)[4], wu4 (&wb)[WNBM][6], wu4 (&wc)[WNB2][4],
++                                      const int kend = NKB1, const int kst = 0, const int ksm = 0) {
++#if KS
++#define KEND kend
++#else
++#define KEND NKB1
++#endif
++  constexpr int D1 = WNB1 - 1, D2 = WNB2 - 1, WAUX = 2;
++  const int tid = threadIdx.x, lane = tid & 63, w = tid >> 6, j = lane & 15, q = lane >> 4;
++  const rsrc_t rw1 = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
++  const rsrc_t rw2 = mkrsn(a.w2 + (size_t)(e * 16 + s) * W2_CTA * 16, 0x7fffffff);
++  const int vw1 = (w * 6 * 64 + lane) * 16, vw2 = (w * 4 * 64 + lane) * 16;
++  const uint8_t* xg = a.A1 + (size_t)e * MAXROWS * H;
++  const float* xgs = a.A1s + (size_t)e * MAXROWS * 32;
++  const rsrc_t rab = mkrsn(a.act + (size_t)e * MAXROWS * INTER * 2, 0x7fffffff);
++  const int xr = tid >> 1, xh = tid & 1;
++  const int fb = 96 * s + 24 * w;
++  const int fq = fb + 4 * q;
++  const int rb0 = fq >> 7, rb1 = 12 + (fq >> 7);
++  const int f2 = fb + 16 + 4 * (q & 1);
++  const int rb2 = (q < 2 ? 0 : 12) + (f2 >> 7);
++  const int r1 = rot1_of(e, s) + (KS ? kst : 0), r2 = rot2_of(e, s);
++  // XCP: x k-blocks >= KC0 are read from the L2-cached A1 copy; CTA s copies k-blocks KC0+s and KC0+s+16 of all rows
++  // from the receive slots at its pass start and counts on xcc[e] once the copies are complete (stage 2)
++  const bool xcp = XCP && R <= WRC;
++  unsigned* xcc = a.sync + 2560 + 32 * e;
++  if (XCP && !xcp && tid == 0) __hip_atomic_fetch_add(xcc, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);   // keep the epoch count
++  const rsrc_t rxa = mkrsn(xg, R * H);
++  for (int pb = 0; pb < R; pb += WRC) {
++    const int nrow = min(WRC, R - pb), ng = (nrow + 15) >> 4;
++    if (!W1E || pb > 0 || (KS && ksm == 2)) {
++#pragma unroll
++      for (int d = 0; d < D1; ++d)
++#pragma unroll
++        for (int i = 0; i < 6; ++i) wb[d][i] = wld4<WAUX>(rw1, vw1, k1p(d, r1) * W1_KB * 16 + i * 1024);
++    }
++    const bool xok = xr < nrow;
++#if DIRECTX
++    const bool gat = (DIRECTX == 2 && a.M >= GATM) || XCH;   // rows were gathered into the cacheable A1 by the expert's 16 CTAs
++    rsrc_t rx, rxs;
++    int vx, vxs;
++    if (gat) {
++      rx = mkrsn(xg, R * H); rxs = mkrsn(xgs, R * 128);
++      vx = xok ? (pb + xr) * H + xh * 64 : R * H; vxs = xok ? (pb + xr) * 128 : R * 128;
++    } else {
++    // x rows read straight from this rank's receive slots (no gather): row -> (src rank, token) slot via the list
++    const int code = xok ? a.list[e * MAXROWS + pb + xr] : 0;
++    const int slot = (code >> 16) * MAXT + ((code >> 3) & 255);
++    rx = mkrsn(a.recv_x[a.rank] + (size_t)par * 8 * MAXT * H, 8 * MAXT * H);
++    rxs = mkrsn(a.recv_s[a.rank] + (size_t)par * 8 * MAXT * 32, 8 * MAXT * 128);
++    vx = xok ? slot * H + xh * 64 : 8 * MAXT * H; vxs = xok ? slot * 128 : 8 * MAXT * 128;
++    }
++#else
++    const rsrc_t rx = mkrsn(xg, R * H), rxs = mkrsn(xgs, R * 128);
++    const int vx = xok ? (pb + xr) * H + xh * 64 : R * H, vxs = xok ? (pb + xr) * 128 : R * 128;
++#endif
++    // x k-block chunk i of this thread: global voffset vxi[i] (+ kb*128), LDS offset xlo[i]
++    int vxi[4], xlo[4], vsi[4], vai[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) { vxi[i] = vx + 16 * i; xlo[i] = xr * XROW + xh * 64 + 16 * i; vai[i] = R * H; }
++    if (G1CO) {   // coalesced: 8 consecutive lanes read one row's 128 B (rows 32i + tid/8)
++      const int c = tid & 7;
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        const int ri = 32 * i + (tid >> 3);
++        xlo[i] = ri * XROW + 16 * c;
++        vai[i] = ri < nrow ? (pb + ri) * H + 16 * c : R * H;
++#if DIRECTX
++        if (gat) { vxi[i] = ri < nrow ? (pb + ri) * H + 16 * c : R * H; vsi[i] = ri < nrow ? (pb + ri) * 128 + 16 * c : R * 128; }
++        else {
++          const int cd = ri < nrow ? ((PCL && pb == 0) ? pcl[i] : a.list[e * MAXROWS + pb + ri]) : 0;
++          const int sl = (cd >> 16) * MAXT + ((cd >> 3) & 255);
++          vxi[i] = ri < nrow ? sl * H + 16 * c : 8 * MAXT * H;
++          vsi[i] = ri < nrow ? sl * 128 + 16 * c : 8 * MAXT * 128;
++        }
++#else
++        vxi[i] = ri < nrow ? (pb + ri) * H + 16 * c : R * H;
++        vsi[i] = ri < nrow ? (pb + ri) * 128 + 16 * c : R * 128;
++#endif
++      }
++    }
++    wu4 scv[4];
++    if (G1SC) {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) scv[i] = wld4(rxs, vsi[i], 0);
++    }
++    wu4 cpv[2][4];
++    if (xcp) {
++#pragma unroll
++      for (int c2 = 0; c2 < 2; ++c2) {
++        const int kc = KC0 + s + 16 * c2;
++        if (kc < NKB1) {
++#pragma unroll
++          for (int i = 0; i < 4; ++i) cpv[c2][i] = wld4(rx, vxi[i], kc * 128);
++        }
++      }
++    }
++    wu4 xb[WNBM][4];
++    float xsb[WNBM];
++#pragma unroll
++    for (int d = 0; d < D1 + ((XX2 || XH || SS2 || NBR) ? 1 : 0); ++d) {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) xb[d][i] = wld4(rx, vxi[i], k1p(d, r1) * 128);
++      if (!G1SC) xsb[d] = wld1(rxs, vxs, k1p(d, r1) * 4);
++    }
++    if (xcp) {   // invalid rows: vai is past the A1 record -> the buffer store is dropped
++#pragma unroll
++      for (int c2 = 0; c2 < 2; ++c2) {
++        const int kc = KC0 + s + 16 * c2;
++        if (kc < NKB1) {
++#pragma unroll
++          for (int i = 0; i < 4; ++i) __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(v4u, cpv[c2][i]), rxa, vai[i] + kc * 128, 0, 0);
++        }
++      }
++    }
++    unsigned xcv = 0;
++    long g1sink = 0;   // G1HALF=2 / G1ZB timing knobs
++    const rsrc_t rxq = xcp ? rxa : rx;
++    int vxq[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) vxq[i] = xcp ? vai[i] : vxi[i];
++#if THR1 > 0
++    const bool thr = ng <= THRNG + (a.M >= 128 ? 2 : (a.M >= 64 ? 1 : 0)) - 1;
++#endif
++    auto g1pass = [&](auto ngc) __attribute__((always_inline)) {
++      constexpr int NG = decltype(ngc)::value;
++      constexpr int WD = (WD1H > 0 && NG >= NGD) ? WD1H : WNB1;   // ring depth of this pass
++      constexpr int DD = WD - 1;
++      static_assert(WD == 2 || WD == 3, "ring depth 2 or 3");
++      constexpr bool NB5 = NBR && NG <= 3 && NG >= NBRLO && WD == 2 && !XX2 && !XCP && G1SC;   // barrier-free: 5 LDS x slots, per-slot wave counters
++      constexpr int NBS = 48 * XROW;
++      constexpr bool SS = !NB5 && SS2 && NG <= SS2N && NG >= SS2LO && WD == 2 && !XX2 && !XCP && G1SC;   // 2 k-blocks of x per LDS buffer, one barrier per 2 k-blocks
++      constexpr int SK = (SS && SS4 && NG <= 2) ? 4 : 2;             // k-blocks per LDS x buffer (4 when the pass has <= 32 rows)
++      constexpr int SRS = (SK == 4 ? 32 : 64) * XROW;                // LDS bytes per k-block slot
++      if constexpr (SS && SK == 4) {   // x(1..3) of the first super-stage (the pass prologue loaded x(0) chunk 0 into xb[0][0]); NLI == 1
++        xb[0][1] = wld4(rx, vxi[0], k1p(1, r1) * 128);
++        xb[1][0] = wld4(rx, vxi[0], k1p(2, r1) * 128);
++        xb[1][1] = wld4(rx, vxi[0], k1p(3, r1) * 128);
++      }
++      constexpr int GC = NG == 4 ? GC4 : (NG <= 4 ? NG : (NG % 4 == 0 ? 4 : 3));
++      constexpr int NLI = (LR & 1) && G1CO ? ((NG * 16 + 31) / 32 < 4 ? (NG * 16 + 31) / 32 : 4) : 4;   // x chunks (32 rows each) this pass needs
++      wf4 acc[3][NG];
++#pragma unroll
++      for (int t = 0; t < 3; ++t)
++#pragma unroll
++        for (int g = 0; g < NG; ++g) acc[t][g] = wf4{0.f, 0.f, 0.f, 0.f};
++      if constexpr (DD > D1) {   // deeper ring: k-blocks D1 .. DD-1 issued now (x first, then w1)
++#pragma unroll
++        for (int d = D1; d < DD; ++d) {
++#pragma unroll
++          for (int i = 0; i < NLI; ++i) xb[d][i] = wld4(rx, vxi[i], k1p(d, r1) * 128);
++          if (!G1SC) xsb[d] = wld1(rxs, vxs, k1p(d, r1) * 4);
++#pragma unroll
++          for (int i = 0; i < 6; ++i) wb[d][i] = wld4<WAUX>(rw1, vw1, k1p(d, r1) * W1_KB * 16 + i * 1024);
++        }
++      }
++#if G1SC
++      {   // scales of rows 32i + tid/8, k-blocks 4c..4c+3 (read in st1 after its barrier)
++        const int c = tid & 7;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          float* d = sxs + (32 * i + (tid >> 3)) * 33 + 4 * c;
++          d[0] = __uint_as_float(scv[i].x); d[1] = __uint_as_float(scv[i].y); d[2] = __uint_as_float(scv[i].z); d[3] = __uint_as_float(scv[i].w);
++        }
++      }
++#endif
++      if constexpr (NB5) {   // slots 0, 1 <- x(0), x(1); registers <- x(2), x(3); counters 0; one barrier
++        if (tid < 8) nbc[tid] = 0;
++#pragma unroll
++        for (int i = 0; i < NLI; ++i) {
++          if (32 * i + (tid >> 3) < NG * 16) {
++            *reinterpret_cast<wu4*>(&stg[0][0] + xlo[i]) = xb[0][i];
++            *reinterpret_cast<wu4*>(&stg[0][0] + NBS + xlo[i]) = xb[1][i];
++          }
++        }
++#pragma unroll
++        for (int i = 0; i < NLI; ++i) { xb[0][i] = wld4(rx, vxi[i], k1p(2, r1) * 128); xb[1][i] = wld4(rx, vxi[i], k1p(3, r1) * 128); }
++        lds_sync();
++      }
++      // ph: 0..3 = peeled stage kb (XCP: copy count at 1, gate at 3), 9 = steady-state loop (kb >= 4)
++      auto st1 = [&](const int kb, const int b, auto phc) __attribute__((always_inline)) {
++        constexpr int PH = decltype(phc)::value;
++        uint8_t* sb = NB5 ? &stg[0][0] + (kb % 5) * NBS : (SS ? stg[(kb / SK) & 1] + (kb % SK) * SRS : stg[kb & 1]);
++        const int kbp = k1p(kb, r1);
++        if (SB1 && NG >= SB1MIN) __builtin_amdgcn_sched_barrier(0);   // keep this stage's x LDS stores (vmcnt wait on x(kb)) out of the previous stage's MFMA block
++#if THR1 > 0
++        if (thr) __builtin_amdgcn_s_sleep(THR1);   // light expert: fewer w1 bytes in flight (HBM share to the heavy experts)
++#endif
++        if constexpr (XCP && PH == 1) {   // every thread passed its x(0) wait (issued after its copy stores) before the stage-0 barrier
++          if (xcp) {
++            if (tid == 0) __hip_atomic_fetch_add(xcc, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++            xcv = ld_agent(xcc);
++          }
++        }
++        if constexpr (XCP && PH == 3) {
++          if (xcp) {
++            while (__builtin_amdgcn_readfirstlane(xcv) < tgt * 16u) { __builtin_amdgcn_s_sleep(1); xcv = ld_agent(xcc); }
++            asm volatile("buffer_inv sc0" ::: "memory");
++          }
++        }
++#if XH
++        auto xhst = [&](const int kb, const int b) __attribute__((always_inline)) {   // x(kb+1) -> stg[(kb+1)&1], refill with x(kb+3)
++          const int ob = b ^ 1;
++          if constexpr (PH != 10) {   // PH 10 = last stage (kb = KEND-1): nothing left to stage
++#pragma unroll
++            for (int i = 0; i < NLI; ++i) *reinterpret_cast<wu4*>(stg[(kb + 1) & 1] + xlo[i]) = xb[ob][i];
++          }
++          const int kx = kb + 3 < KEND ? kb + 3 : KEND - 1;
++#pragma unroll
++          for (int i = 0; i < NLI; ++i) xb[ob][i] = wld4(rx, vxi[i], k1p(kx, r1) * 128);
++        };
++        lds_sync();   // stg[kb&1] holds x(kb) of all waves; every wave finished reading stg[(kb+1)&1] (stage kb-1)
++        {
++          const int ob = b ^ 1;
++          if (XH == 1) xhst(kb, b);
++          const int kn = kb + 1 < KEND ? kb + 1 : KEND - 1;
++#pragma unroll
++          for (int i = 0; i < 6; ++i) wb[ob][i] = wld4<WAUX>(rw1, vw1, (G1HIT ? (kn & 3) : k1p(kn, r1)) * W1_KB * 16 + i * 1024);
++        }
++#else
++        if constexpr (NB5) {
++          // RAW: every wave wrote x(kb) (at its stage kb-2); WAR: slot (kb+2)%5 was last read at stage kb-3, and every wave has
++          // started stage kb-2 (it wrote x(kb) there after its own stage kb-2 wait) -> no barrier
++          if (kb >= 2) {
++            const unsigned need = 4u * (unsigned)((kb - 2) / 5 + 1);
++            while (__hip_atomic_load(&nbc[kb % 5], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP) < need) __builtin_amdgcn_s_sleep(0);
++          }
++          if (kb + 2 < KEND) {
++            uint8_t* sw = &stg[0][0] + ((kb + 2) % 5) * NBS;
++#pragma unroll
++            for (int i = 0; i < NLI; ++i) if (32 * i + (tid >> 3) < NG * 16) *reinterpret_cast<wu4*>(sw + xlo[i]) = xb[kb & 1][i];
++            if (lane == 0) __hip_atomic_fetch_add(&nbc[(kb + 2) % 5], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_WORKGROUP);
++            if (kb + 4 < KEND) {
++#pragma unroll
++              for (int i = 0; i < NLI; ++i) xb[kb & 1][i] = wld4(rx, vxi[i], k1p(kb + 4, r1) * 128);
++            }
++          }
++          {
++            const int kn = kb + 1 < KEND ? kb + 1 : KEND - 1;
++#pragma unroll
++            for (int i = 0; i < 6; ++i) wb[b ^ 1][i] = wld4<WAUX>(rw1, vw1, k1p(kn, r1) * W1_KB * 16 + i * 1024);
++          }
++        } else if constexpr (SS) {
++          // even kb: x(kb), x(kb+1) (loaded one super-stage ago) -> this super-stage's buffer, x(kb+2), x(kb+3) and w1(kb+1) issued, barrier;
++          // odd kb: only w1(kb+1). WAR: the buffer was last read 2 super-stages ago (every wave passed the previous super-stage barrier)
++          if (SK == 4 && (kb % SK) == 0) {   // NLI == 1: slot j = xb[j >> 1][j & 1] holds x(kb + j)
++#pragma unroll
++            for (int jj = 0; jj < 4; ++jj) *reinterpret_cast<wu4*>(sb + jj * SRS + xlo[0]) = xb[jj >> 1][jj & 1];
++#pragma unroll
++            for (int jj = 0; jj < 4; ++jj) {
++              const int kx = kb + 4 + jj < KEND ? kb + 4 + jj : KEND - 1;
++              xb[jj >> 1][jj & 1] = wld4(rx, vxi[0], k1p(kx, r1) * 128);
++            }
++          }
++          if (SK == 2 && (kb & 1) == 0) {
++#pragma unroll
++            for (int i = 0; i < NLI; ++i) {
++              *reinterpret_cast<wu4*>(sb + xlo[i]) = xb[0][i];
++              *reinterpret_cast<wu4*>(sb + 64 * XROW + xlo[i]) = xb[1][i];
++            }
++            const int k2 = kb + 2 < KEND ? kb + 2 : KEND - 1, k3 = kb + 3 < KEND ? kb + 3 : KEND - 1;
++#pragma unroll
++            for (int i = 0; i < NLI; ++i) xb[0][i] = wld4(rx, vxi[i], k1p(k2, r1) * 128);
++#pragma unroll
++            for (int i = 0; i < NLI; ++i) xb[1][i] = wld4(rx, vxi[i], k1p(k3, r1) * 128);
++          }
++          {
++            const int kn = kb + 1 < KEND ? kb + 1 : KEND - 1;
++#pragma unroll
++            for (int i = 0; i < 6; ++i) wb[b ^ 1][i] = wld4<WAUX>(rw1, vw1, k1p(kn, r1) * W1_KB * 16 + i * 1024);
++          }
++          if ((kb % SK) == 0) lds_sync();
++        } else {
++#pragma unroll
++        for (int i = 0; i < NLI; ++i) *reinterpret_cast<wu4*>(sb + xlo[i]) = xb[b][i];
++        if (!G1SC && xh == 0) stsc[kb & 1][xr] = xsb[b];
++        {
++          const int nbuf = (b + DD) % WD;
++          const int kn = kb + DD < KEND ? kb + DD : KEND - 1;
++#pragma unroll
++          for (int i = 0; i < NLI; ++i) {
++            if constexpr (XCP && PH >= 3) xb[nbuf][i] = wld4(rxq, vxq[i], kn * 128);   // A1 copy when xcp, else the slots
++            else if constexpr (!(XX2 && WD == 2)) xb[nbuf][i] = wld4(rx, vxi[i], k1p(kn, r1) * 128);
++          }
++          if (!G1SC) xsb[nbuf] = wld1(rxs, vxs, k1p(kn, r1) * 4);
++#pragma unroll
++          for (int i = 0; i < 6; ++i) wb[nbuf][i] = wld4<WAUX>(rw1, vw1, (G1HIT ? (kn & 3) : k1p(kn, r1)) * W1_KB * 16 + i * 1024);
++          if constexpr (XX2 && WD == 2 && !(XCP && PH >= 3)) {   // slot b was just stored: x(kb+2), issued AFTER w1(kb+1) (in-order vmcnt)
++#pragma unroll
++            for (int i = 0; i < NLI; ++i) xb[b][i] = wld4(rx, vxi[i], k1p(kb + 2 < NKB1 ? kb + 2 : NKB1 - 1, r1) * 128);
++          }
++        }
++        if (!G1NOBAR || PH < 2) lds_sync();
++        }
++#endif
++        const float sw0 = sw1[rb0 * 32 + kbp], swu = sw1[rb1 * 32 + kbp], sw2v = sw1[rb2 * 32 + kbp];
++        long wa[3][4];
++#pragma unroll
++        for (int t = 0; t < 3; ++t) {
++          wa[t][0] = as_long(wb[b][2 * t].x, wb[b][2 * t].y);
++          wa[t][1] = as_long(wb[b][2 * t].z, wb[b][2 * t].w);
++          wa[t][2] = as_long(wb[b][2 * t + 1].x, wb[b][2 * t + 1].y);
++          wa[t][3] = as_long(wb[b][2 * t + 1].z, wb[b][2 * t + 1].w);
++        }
++#pragma unroll
++        for (int g0 = 0; g0 < NG; g0 += GC) {
++          long bb[GC][4];
++          float scx[GC];
++#pragma unroll
++          for (int gi = 0; gi < GC; ++gi) {
++            if (g0 + gi >= NG) continue;
++            const uint8_t* bp = sb + ((g0 + gi) * 16 + j) * XROW + q * 32;
++            const wu4 b0 = *reinterpret_cast<const wu4*>(bp);
++            const wu4 b1 = *reinterpret_cast<const wu4*>(bp + 16);
++#if G1SC
++            scx[gi] = sxs[((g0 + gi) * 16 + j) * 33 + kbp];
++#else
++            scx[gi] = stsc[kb & 1][(g0 + gi) * 16 + j];
++#endif
++            bb[gi][0] = as_long(b0.x, b0.y); bb[gi][1] = as_long(b0.z, b0.w);
++            bb[gi][2] = as_long(b1.x, b1.y); bb[gi][3] = as_long(b1.z, b1.w);
++          }
++#if XH
++          if (XH == 2 && g0 == 0) xhst(kb, b);   // after this stage's first B reads, before its MFMAs
++#endif
++          wf4 tmp[3][GC];
++#pragma unroll
++          for (int gi = 0; gi < GC; ++gi)
++#pragma unroll
++            for (int t = 0; t < 3; ++t) if (g0 + gi < NG) tmp[t][gi] = wf4{0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++          for (int k = 0; k < (G1HALF ? 2 : 4); ++k)
++#pragma unroll
++            for (int gi = 0; gi < GC; ++gi)
++#pragma unroll
++              for (int t = 0; t < 3; ++t)
++                if (g0 + gi < NG) tmp[t][gi] = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(wa[t][k], (G1ZB ? 0l : bb[gi][k]), tmp[t][gi], 0, 0, 0);
++          if (G1HALF == 2) {   // timing only: keep the unused w1 / x operand loads alive
++#pragma unroll
++            for (int t = 0; t < 3; ++t) g1sink ^= wa[t][2] ^ wa[t][3];
++#pragma unroll
++            for (int gi = 0; gi < GC; ++gi) if (g0 + gi < NG) g1sink ^= bb[gi][2] ^ bb[gi][3];
++          }
++          if (G1ZB) {
++#pragma unroll
++            for (int gi = 0; gi < GC; ++gi) if (g0 + gi < NG) g1sink ^= bb[gi][0] ^ bb[gi][1] ^ bb[gi][2] ^ bb[gi][3];
++          }
++#pragma unroll
++          for (int gi = 0; gi < GC; ++gi) {
++            if (g0 + gi >= NG) continue;
++            if (G1NOSC) { acc[0][g0 + gi] += tmp[0][gi]; acc[1][g0 + gi] += tmp[1][gi]; acc[2][g0 + gi] += tmp[2][gi]; } else {
++            acc[0][g0 + gi] += tmp[0][gi] * (scx[gi] * sw0);
++            acc[1][g0 + gi] += tmp[1][gi] * (scx[gi] * swu);
++            acc[2][g0 + gi] += tmp[2][gi] * (scx[gi] * sw2v);
++            }
++          }
++        }
++      };
++      static_assert(WNB1 == 2, "peeled stages assume WNB1 == 2");
++#if XH
++      {   // x(0) -> stg[0] now; slot 0 refilled with x(2) (slot 1 holds x(1))
++#pragma unroll
++        for (int i = 0; i < NLI; ++i) *reinterpret_cast<wu4*>(stg[0] + xlo[i]) = xb[0][i];
++#pragma unroll
++        for (int i = 0; i < NLI; ++i) xb[0][i] = wld4(rx, vxi[i], k1p(2, r1) * 128);
++      }
++#endif
++      if constexpr (WD == 2) {
++        st1(0, 0, IC<0>{}); st1(1, 1, IC<1>{}); st1(2, 0, IC<2>{}); st1(3, 1, IC<3>{});
++#if XH
++        for (int kb0 = 4; kb0 < KEND - 2; kb0 += 2) {
++#pragma unroll
++          for (int b = 0; b < 2; ++b) st1(kb0 + b, b, IC<9>{});
++        }
++        st1(KEND - 2, 0, IC<9>{}); st1(KEND - 1, 1, IC<10>{});
++#else
++        if constexpr (SK == 4) {
++          for (int kb0 = 4; kb0 < KEND; kb0 += 4) {
++#pragma unroll
++            for (int u = 0; u < 4; ++u) st1(kb0 + u, u & 1, IC<9>{});
++          }
++        } else
++        for (int kb0 = 4; kb0 < KEND; kb0 += 2) {
++#pragma unroll
++          for (int b = 0; b < 2; ++b) st1(kb0 + b, b, IC<9>{});
++        }
++#endif
++        if constexpr (NB5) lds_sync();   // the epilogue reuses stg[0]; waves may still be reading the last slots
++      } else {   // WD == 3: peel 5 stages, then 9 x 3
++        st1(0, 0, IC<0>{}); st1(1, 1, IC<1>{}); st1(2, 2, IC<2>{}); st1(3, 0, IC<3>{}); st1(4, 1, IC<9>{});
++        for (int kb0 = 5; kb0 < NKB1; kb0 += 3) {
++          st1(kb0, 2, IC<9>{}); st1(kb0 + 1, 0, IC<9>{}); st1(kb0 + 2, 1, IC<9>{});
++        }
++      }
++#if KS
++      if (ksm) {
++        const rsrc_t rpp = mkrsn(a.A1 + (size_t)(e * 16 + s) * KSP_BYTES, KSP_BYTES);
++        unsigned* kf = a.sync + KSF_OFF + e * 16 + s;
++        if (ksm == 2) {   // helper: fp32 partial sums of k-blocks [kst, 32) -> L2, then the (e, s) flag
++#pragma unroll
++          for (int t = 0; t < 3; ++t)
++#pragma unroll
++            for (int g = 0; g < NG; ++g)
++              __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(v4u, acc[t][g]), rpp, ((t * 8 + g) * 256 + tid) * 16, 0, 0);
++          xcd_release();
++          __syncthreads();
++          if (tid == 0) __hip_atomic_store(kf, tgt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++          return;
++        }
++        if (tid == 0) { while (ld_agent(kf) < tgt) __builtin_amdgcn_s_sleep(1); }
++        __syncthreads();
++        asm volatile("buffer_inv sc0" ::: "memory");
++#pragma unroll
++        for (int t = 0; t < 3; ++t)
++#pragma unroll
++          for (int g = 0; g < NG; ++g)
++            acc[t][g] += __builtin_bit_cast(wf4, wld4(rpp, ((t * 8 + g) * 256 + tid) * 16, 0));
++      }
++#endif
++      if (!JR && pb + WRC >= R) {
++#pragma unroll
++        for (int d = 0; d < D2; ++d)
++#pragma unroll
++          for (int t = 0; t < 4; ++t) wc[d][t] = wld4<WAUX>(rw2, vw2, k2p(d, r2) * W2_KS * 16 + t * 1024);
++      }
++#if G2F8
++      {   // act = silu(gate)*up -> fp8 with one scale per (row, this CTA's 96 features): wave amax -> LDS -> CTA amax
++        float* wam = reinterpret_cast<float*>(&stg[0][0]);   // [4][WRC]; stg[0] was last read in stage KEND-2 (every wave is past stage KEND-1's barrier)
++#pragma unroll
++        for (int g = 0; g < NG; ++g) {
++          const wf4 gt = acc[0][g], up = acc[1][g], t2 = acc[2][g];
++          wf4 u2;
++#pragma unroll
++          for (int r = 0; r < 4; ++r) u2[r] = __shfl_xor(t2[r], 32);
++          float mx = 0.f;
++#pragma unroll
++          for (int r = 0; r < 4; ++r) {
++            acc[0][g][r] = silu_mul(gt[r], up[r]);
++            acc[2][g][r] = q < 2 ? silu_mul(t2[r], u2[r]) : 0.f;
++            mx = fmaxf(mx, fmaxf(fabsf(acc[0][g][r]), fabsf(acc[2][g][r])));
++          }
++          mx = fmaxf(mx, __shfl_xor(mx, 16));
++          mx = fmaxf(mx, __shfl_xor(mx, 32));
++          if (q == 0) wam[w * WRC + g * 16 + j] = mx;
++        }
++        lds_sync();
++        const rsrc_t rsa = mkrsn(a.acts + (size_t)e * MAXROWS * 16, 0x7fffffff);
++        const int pq0 = aperm(fq), pq2 = aperm(f2);
++#pragma unroll
++        for (int g = 0; g < NG; ++g) {
++          const int lr = g * 16 + j;
++          if (g < ng && lr < nrow) {
++            const float mx = fmaxf(fmaxf(wam[lr], wam[WRC + lr]), fmaxf(wam[2 * WRC + lr], wam[3 * WRC + lr]));
++            const float inv = mx > 0.f ? 240.f / mx : 0.f;
++            const wf4 v0 = acc[0][g] * inv, v2 = acc[2][g] * inv;
++            __builtin_amdgcn_raw_buffer_store_b32(pack4_fp8(v0[0], v0[1], v0[2], v0[3]), rab, (pb + lr) * INTER + pq0, 0, 0);
++            if (q < 2) __builtin_amdgcn_raw_buffer_store_b32(pack4_fp8(v2[0], v2[1], v2[2], v2[3]), rab, (pb + lr) * INTER + pq2, 0, 0);
++            if (w == 0 && q == 0) __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(mx > 0.f ? mx * (1.f / 240.f) : 1.f), rsa, ((pb + lr) * 16 + s) * 4, 0, 0);
++          }
++        }
++      }
++      if (false)
++#endif
++#pragma unroll
++      for (int g = 0; g < NG; ++g) {
++        if (g < ng) {
++          const int lr = g * 16 + j;
++          const bool ok = lr < nrow;
++          wf4 gt = acc[0][g], up = acc[1][g];
++          if (ok) {
++            wu2 v;
++            v.x = bf16_pack(APS * silu_mul(gt[0], up[0]), APS * silu_mul(gt[1], up[1]));
++            v.y = bf16_pack(APS * silu_mul(gt[2], up[2]), APS * silu_mul(gt[3], up[3]));
++            __builtin_amdgcn_raw_buffer_store_b64(v, rab, ((pb + lr) * INTER + fq) * 2, 0, 0);
++          }
++          wf4 t2 = acc[2][g];
++          wf4 u2;
++#pragma unroll
++          for (int r = 0; r < 4; ++r) u2[r] = __shfl_xor(t2[r], 32);
++          if (ok && q < 2) {
++            wu2 v;
++            v.x = bf16_pack(APS * silu_mul(t2[0], u2[0]), APS * silu_mul(t2[1], u2[1]));
++            v.y = bf16_pack(APS * silu_mul(t2[2], u2[2]), APS * silu_mul(t2[3], u2[3]));
++            __builtin_amdgcn_raw_buffer_store_b64(v, rab, ((pb + lr) * INTER + f2) * 2, 0, 0);
++          }
++        }
++      }
++      if ((G1HALF == 2 || G1ZB) && g1sink == 0x5a5a5a5a5a5al && a.M == -7) a.st[0] = (int)(g1sink ^ (g1sink >> 32));
++      if (JR && !KS && pb + WRC >= R) {   // G2 prologue weights issued AFTER the act stores: the join waits only for the stores
++        __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++        for (int d = 0; d < D2; ++d)
++#pragma unroll
++          for (int t = 0; t < 4; ++t) wc[d][t] = wld4<WAUX>(rw2, vw2, k2p(d, r2) * W2_KS * 16 + t * 1024);
++        __builtin_amdgcn_sched_barrier(0);
++      }
++    };
++    if (ng <= 1) g1pass(IC<1>{});
++    else if (ng <= 2) g1pass(IC<2>{});
++    else if (ng <= 3) g1pass(IC<3>{});
++    else if (ng <= 4) g1pass(IC<4>{});
++    else if (G1N5 && ng == 5) g1pass(IC<5>{});
++    else if (ng <= 6) g1pass(IC<6>{});
++    else if (G1N5 && ng == 7) g1pass(IC<7>{});
++    else g1pass(IC<8>{});
++    if (pb + WRC < R) lds_sync();
++  }
++}
++
++// part 2: GEMM2 for all rows of expert e; weighted bf16 push into the owner's comb[par][t][k] slot
++#ifndef AX2
++#define AX2 0     // 1 (WNB2 == 2): G2 act register ring 2 k-steps ahead (w2 stays 1 ahead), same registers
++#endif
++#if AX2 && WNB2 != 2
++#error "AX2 needs WNB2 == 2"
++#endif
++#ifndef G2D
++#define G2D 0     // 1: G2 passes with NG <= G2DMAX load their act operands per wave straight from L2 into registers (no LDS, no k-step barrier)
++#endif
++#ifndef G2DMAX
++#define G2DMAX 4
++#endif
++#ifndef G2NOW
++#define G2NOW 0   // timing only: 1 = no w2 loads in the G2 loop, 2 = only odd experts skip them
++#endif
++#ifndef W2AUX
++#define W2AUX 2
++#endif
++#ifndef G2PFD
++#define G2PFD 0   // >0: inside the G2 loop, warm w2 k-step ks+G2PFD into L2 (the register ring is only 1 step ahead)
++#endif
++#ifndef G2PFA
++#define G2PFA 0   // aux bits of the warm load
++#endif
++#ifndef G2N78
++#define G2N78 0   // 1 (needs G2T, G2N56): exact G2 instantiations for 7 and 8 row groups (the generic NG=8 path guarded g < ng at run time and drained the w2 ring each k-step)
++#endif
++__device__ __forceinline__ void ws_g2(const Args& a, const int e, const int s, const int R, const unsigned par, wu4 (&wc)[WNB2][4]) {
++  constexpr int D2 = WNB2 - 1, WAUX = W2AUX;
++  unsigned g2pf = 0;
++  const bool now = G2NOW == 1 || (G2NOW == 2 && (e & 1));
++  const int tid = threadIdx.x, lane = tid & 63, w = tid >> 6, j = lane & 15, q = lane >> 4;
++  const rsrc_t rw2 = mkrsn(a.w2 + (size_t)(e * 16 + s) * W2_CTA * 16, 0x7fffffff);
++  const int vw2 = (w * 4 * 64 + lane) * 16;
++  const int xr = tid >> 1, xh = tid & 1;
++  const int nb0 = 256 * s + 64 * w;
++  const int nblk = nb0 >> 7;
++  const int r2 = rot2_of(e, s);
++  const rsrc_t ra = mkrsn(a.act + (size_t)e * MAXROWS * INTER * 2, R * INTER * (G2F8 ? 1 : 2));
++  constexpr int AKS = G2F8 ? 64 : 128;   // act bytes per row per k-step
++  float* sat = sxs;   // G2F8: [row][17] act scale ratios s[b-1]/s[b] (b = 1..15; [0] = 1), [16] = s[15]
++  for (int pb = 0; pb < R; pb += WRC) {
++    const int nrow = min(WRC, R - pb), ng = (nrow + 15) >> 4;
++    if (pb > 0) {
++#pragma unroll
++      for (int d = 0; d < D2; ++d)
++#pragma unroll
++        for (int t = 0; t < 4; ++t) wc[d][t] = wld4<WAUX>(rw2, vw2, k2p(d, r2) * W2_KS * 16 + t * 1024);
++    }
++    auto g2pass = [&](auto ngc) __attribute__((always_inline)) {
++    constexpr int NG = decltype(ngc)::value;
++    const int ngx = (NG == 8 && !G2N78) ? ng : NG;
++    constexpr int NLI = G2F8 ? (NG * 16 + 63) / 64 : ((LR & 2) && G2CO ? ((NG * 16 + 31) / 32 < 4 ? (NG * 16 + 31) / 32 : 4) : 4);   // act chunks (32 rows each; G2F8 64) this pass needs
++    const int va = xr < nrow ? (pb + xr) * INTER * 2 + xh * 64 : R * INTER * 2;
++    int vai[4], alo[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      if (G2F8) {   // 4 lanes x 16 B per row (64 B k-step), 64 rows per chunk
++        const int ri = 64 * i + (tid >> 2), c = tid & 3;
++        vai[i] = ri < nrow ? (pb + ri) * INTER + 16 * c : R * INTER;
++        alo[i] = ri * XROW + 16 * c;
++      } else if (G2CO) {
++        const int ri = 32 * i + (tid >> 3), c = tid & 7;
++        vai[i] = ri < nrow ? (pb + ri) * INTER * 2 + 16 * c : R * INTER * 2;
++        alo[i] = ri * XROW + 16 * c;
++      } else { vai[i] = va + 16 * i; alo[i] = xr * XROW + xh * 64 + 16 * i; }
++    }
++    // G2D: act k-step operands loaded straight from L2 into the MFMA B registers of each wave (no LDS staging,
++    // no barrier per k-step); lane (j, q) of group g needs row g*16+j, bytes q*32 .. q*32+31 of the k-step
++    constexpr bool DIR = G2D && NG <= G2DMAX;
++    constexpr int NGD2 = DIR ? NG : 1;
++    int vdr[NGD2];
++#pragma unroll
++    for (int g = 0; g < NGD2; ++g) vdr[g] = (g * 16 + j) < nrow ? (pb + g * 16 + j) * INTER * 2 + q * 32 : R * INTER * 2;
++    wu4 ad[DIR ? WNB2 : 1][NGD2][2];
++    wu4 ab[WNB2][4];
++    if constexpr (DIR) {
++#pragma unroll
++      for (int d = 0; d < D2; ++d)
++#pragma unroll
++        for (int g = 0; g < NG; ++g) { ad[d][g][0] = wld4(ra, vdr[g], k2p(d, r2) * 128); ad[d][g][1] = wld4(ra, vdr[g], k2p(d, r2) * 128 + 16); }
++    } else {
++#pragma unroll
++    for (int d = 0; d < ((G2F8 && WNB2 == 3) ? 1 : D2); ++d)
++#pragma unroll
++      for (int i = 0; i < NLI; ++i) ab[d][i] = wld4(ra, vai[i], k2p(d, r2) * AKS);
++    if (AX2) {   // act k-step 1 too: the act ring runs 2 k-steps ahead in the same 2 slots
++#pragma unroll
++      for (int i = 0; i < NLI; ++i) ab[1][i] = wld4(ra, vai[i], k2p(1, r2) * 128);
++    }
++    if (G2SS && G2F8 && !AX2) {   // G2SS: act k-step 1 too (both k-steps of the first super-step)
++#pragma unroll
++      for (int i = 0; i < NLI; ++i) ab[1][i] = wld4(ra, vai[i], k2p(1, r2) * AKS);
++    }
++    }
++    wf4 acc[4][8];
++#pragma unroll
++    for (int t = 0; t < 4; ++t)
++#pragma unroll
++      for (int g = 0; g < 8; ++g) acc[t][g] = wf4{0.f, 0.f, 0.f, 0.f};
++#if G2F8
++    if (tid < WRC) {   // act scale ratio table of the pass (visible after the first k-step barrier)
++      const rsrc_t rsa = mkrsn(a.acts + (size_t)e * MAXROWS * 16, R * 64);
++      const int vs = tid < nrow ? (pb + tid) * 64 : R * 64;
++      float sv[16];
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        const wu4 u = wld4(rsa, vs, 16 * i);
++        sv[4 * i] = __uint_as_float(u.x); sv[4 * i + 1] = __uint_as_float(u.y); sv[4 * i + 2] = __uint_as_float(u.z); sv[4 * i + 3] = __uint_as_float(u.w);
++      }
++      const bool ok = tid < nrow;
++      float* d = sat + tid * 17;
++      d[0] = 1.f;
++#pragma unroll
++      for (int i = 1; i < 16; ++i) d[i] = ok ? sv[i - 1] * __builtin_amdgcn_rcpf(sv[i]) : 1.f;
++      d[16] = ok ? sv[15] : 0.f;
++    }
++#endif
++    auto st2 = [&](const int ks, const int b, auto phc) __attribute__((always_inline)) {
++      constexpr int PH = decltype(phc)::value;   // G2F8: ks mod 6 (chunk phase 2PH, 2PH+1 of the 12-chunk act/w2 block pattern)
++      const int wix = (G2F8 && WNB2 == 3) ? PH % 3 : b;   // G2F8 + WNB2 3: w2 ring slot (2 k-steps ahead); act stays 1 ahead in slots b, b^1
++      constexpr bool GS = G2SS && G2F8 && !DIR && !AX2 && WNB2 == 2;   // 2 act k-steps (64 B each) per 144 B LDS row: one barrier per 2 k-steps
++      uint8_t* sb = GS ? stg[(ks >> 1) & 1] : stg[b & 1];
++      const int ko = GS ? (ks & 1) * 64 : 0;
++      if (SB2) __builtin_amdgcn_sched_barrier(0);
++      if constexpr (GS) {
++        if ((ks & 1) == 0) {   // act(ks), act(ks+1) (loaded one super-step ago) -> this super-step's buffer; refill with act(ks+2), act(ks+3)
++#pragma unroll
++          for (int i = 0; i < NLI; ++i) {
++            *reinterpret_cast<wu4*>(sb + alo[i]) = ab[0][i];
++            *reinterpret_cast<wu4*>(sb + alo[i] + 64) = ab[1][i];
++          }
++          const int k2 = ks + 2 < NKS2 ? ks + 2 : NKS2 - 1, k3 = ks + 3 < NKS2 ? ks + 3 : NKS2 - 1;
++#pragma unroll
++          for (int i = 0; i < NLI; ++i) ab[0][i] = wld4(ra, vai[i], k2p(k2, r2) * AKS);
++#pragma unroll
++          for (int i = 0; i < NLI; ++i) ab[1][i] = wld4(ra, vai[i], k2p(k3, r2) * AKS);
++        }
++        const int kn = ks + 1 < NKS2 ? ks + 1 : NKS2 - 1;
++#pragma unroll
++        for (int t = 0; t < 4; ++t) wc[b ^ 1][t] = wld4<WAUX>(rw2, vw2, k2p(kn, r2) * W2_KS * 16 + t * 1024);
++        if ((ks & 1) == 0) lds_sync();
++      } else {
++      if constexpr (!DIR) {
++#pragma unroll
++      for (int i = 0; i < NLI; ++i) *reinterpret_cast<wu4*>(sb + alo[i]) = ab[b][i];
++      }
++      {
++        const int nbuf = (b + D2) % WNB2;
++        const int kn = ks + D2 < NKS2 ? ks + D2 : NKS2 - 1;
++        if constexpr (DIR) {
++#pragma unroll
++          for (int g = 0; g < NG; ++g) { ad[nbuf][g][0] = wld4(ra, vdr[g], k2p(kn, r2) * 128); ad[nbuf][g][1] = wld4(ra, vdr[g], k2p(kn, r2) * 128 + 16); }
++        } else {
++        if (!AX2) {
++          const int abn = (G2F8 && WNB2 == 3) ? (b ^ 1) : nbuf, kna = (G2F8 && WNB2 == 3) ? (ks + 1 < NKS2 ? ks + 1 : NKS2 - 1) : kn;
++#pragma unroll
++        for (int i = 0; i < NLI; ++i) if (!G2NOACT) ab[abn][i] = wld4(ra, vai[i], k2p(kna, r2) * AKS);
++        }
++        }
++        const int wnb = (G2F8 && WNB2 == 3) ? (wix + D2) % WNB2 : nbuf;
++#pragma unroll
++        for (int t = 0; t < 4; ++t) if (!now) wc[wnb][t] = wld4<WAUX>(rw2, vw2, (G2HIT ? (kn & 3) : k2p(kn, r2)) * W2_KS * 16 + t * 1024);
++        if (!DIR && AX2) {   // slot b was just stored to LDS: refill it with act(ks+2), issued AFTER w2(ks+1) (in-order vmcnt)
++          const int kn2 = ks + 2 < NKS2 ? ks + 2 : NKS2 - 1;
++#pragma unroll
++          for (int i = 0; i < NLI; ++i) ab[b][i] = wld4(ra, vai[i], k2p(kn2, r2) * 128);
++        }
++        if (G2PFD > 0 && ks + G2PFD < NKS2)   // L2 warm of k-step ks+G2PFD (one b32 per 64 B of this CTA's 16 KB k-step)
++          g2pf ^= __builtin_amdgcn_raw_buffer_load_b32(rw2, tid * 64, k2p(ks + G2PFD, r2) * W2_KS * 16, G2PFA);
++      }
++      if (!G2NOBAR && !DIR) lds_sync();
++      }
++#if G2F8
++      {
++        wu4 bq[8];
++#pragma unroll
++        for (int g = 0; g < NG; ++g) bq[g] = *reinterpret_cast<const wu4*>(sb + (g * 16 + j) * XROW + ko + 16 * q);
++        auto half = [&](auto hc) __attribute__((always_inline)) {
++          constexpr int HH = decltype(hc)::value, CP = 2 * PH + HH;
++#ifndef G2F8NR
++#define G2F8NR 0   // timing only (wrong results): 1 = no acc rescale at all, 2 = w2-block rescales only (no act-block ones)
++#endif
++#ifndef G2F8IL
++#define G2F8IL 0   // 1: per row group: rescale then its 4 MFMAs (interleaved), instead of all rescales first
++#endif
++          constexpr bool BND = G2F8NR != 1 && ((CP % 3 == 0 && G2F8NR != 2) || CP % 4 == 0);
++          if constexpr (G2F8IL && BND) {
++            const int c = 2 * ks + HH;
++            const float wr = (CP % 4 == 0) ? sw2r[nblk * 12 + (c >> 2)] : 1.f;
++            float rr[8];
++#pragma unroll
++            for (int g = 0; g < NG; ++g) rr[g] = (CP % 3 == 0 && G2F8NR != 2) ? wr * sat[(g * 16 + j) * 17 + c / 3] : wr;
++#pragma unroll
++            for (int g = 0; g < NG; ++g) {
++              const long bv = HH ? as_long(bq[g].z, bq[g].w) : as_long(bq[g].x, bq[g].y);
++#pragma unroll
++              for (int t = 0; t < 4; ++t) {
++                const long av = HH ? as_long(wc[wix][t].z, wc[wix][t].w) : as_long(wc[wix][t].x, wc[wix][t].y);
++                acc[t][g] = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(av, bv, acc[t][g] * rr[g], 0, 0, 0);
++              }
++            }
++            return;
++          }
++          if constexpr (BND) {   // segment boundary at chunk c = 2 ks + HH: acc *= S_old / S_new
++            const int c = 2 * ks + HH;
++            const float wr = (CP % 4 == 0) ? sw2r[nblk * 12 + (c >> 2)] : 1.f;
++#pragma unroll
++            for (int g = 0; g < NG; ++g) {
++              const float r = (CP % 3 == 0 && G2F8NR != 2) ? wr * sat[(g * 16 + j) * 17 + c / 3] : wr;
++#pragma unroll
++              for (int t = 0; t < 4; ++t) acc[t][g] *= r;
++            }
++          }
++#pragma unroll
++          for (int g = 0; g < NG; ++g) {
++            const long bv = HH ? as_long(bq[g].z, bq[g].w) : as_long(bq[g].x, bq[g].y);
++#pragma unroll
++            for (int t = 0; t < 4; ++t) {
++              const long av = HH ? as_long(wc[wix][t].z, wc[wix][t].w) : as_long(wc[wix][t].x, wc[wix][t].y);
++              acc[t][g] = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(av, bv, acc[t][g], 0, 0, 0);
++            }
++          }
++        };
++        half(IC<0>{});
++        half(IC<1>{});
++        return;
++      }
++#endif
++      const float sc = sw2[nblk * 12 + (k2p(ks, r2) >> 1)];
++      if (G2_FAST && ks > 0 && (ks & 1) == 0) {  // k-block switch: acc holds sum/sc_prev -> rescale to sum/sc
++#if G2RT
++        const float r = sw2r[nblk * 12 + (k2p(ks, r2) >> 1)];
++#else
++        const float r = sw2[nblk * 12 + (k2p(ks - 1, r2) >> 1)] / sc;
++#endif
++#pragma unroll
++        for (int g = 0; g < 8; ++g)
++          if (g < ngx)
++#pragma unroll
++            for (int t = 0; t < 4; ++t) acc[t][g] *= r;
++      }
++      uint32_t wv[4][8];
++#pragma unroll
++      for (int t = 0; t < 4; ++t) {
++        const uint32_t u[4] = {wc[b][t].x, wc[b][t].y, wc[b][t].z, wc[b][t].w};
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++#ifdef G2_NOCVT
++          wv[t][2 * k] = u[k]; wv[t][2 * k + 1] = u[k] ^ 0x5555; continue;
++#endif
++          if (G2_FAST && W2CV) {   // exact: fp8 -> fp32 -> upper 16 bits (bf16 holds every e4m3fnuz value)
++            const wf2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(u[k], false), hi = __builtin_amdgcn_cvt_pk_f32_fp8(u[k], true);
++            wv[t][2 * k] = __builtin_amdgcn_perm(__float_as_uint(lo[1]), __float_as_uint(lo[0]), 0x07060302u);
++            wv[t][2 * k + 1] = __builtin_amdgcn_perm(__float_as_uint(hi[1]), __float_as_uint(hi[0]), 0x07060302u);
++            continue;
++          }
++          if (G2_FAST && W2ENC) {  // bytes pre-encoded [s e0 m2 m1 m0 e3 e2 e1]: H = b&0x87, L = (b<<1)&0xf0
++            if (k == 0) {
++#pragma unroll
++              for (int kk = 0; kk < 4; ++kk) {
++                const uint32_t hh = u[kk] & 0x87878787u, ll = (u[kk] << 1) & 0xf0f0f0f0u;
++                wv[t][2 * kk] = __builtin_amdgcn_perm(hh, ll, 0x05010400u);
++                wv[t][2 * kk + 1] = __builtin_amdgcn_perm(hh, ll, 0x07030602u);
++              }
++            }
++            continue;
++          }
++          if (G2_FAST) {  // exact fp8(e4m3fnuz) -> bf16 bit remap; value = fp8 * 2^-119 (fixed in the epilogue)
++            const uint32_t x0 = __builtin_amdgcn_perm(u[k], u[k], 0x010c000cu);
++            const uint32_t x1 = __builtin_amdgcn_perm(u[k], u[k], 0x030c020cu);
++            wv[t][2 * k] = (x0 & 0x80008000u) | ((x0 >> 4) & 0x07f007f0u);
++            wv[t][2 * k + 1] = (x1 & 0x80008000u) | ((x1 >> 4) & 0x07f007f0u);
++            continue;
++          }
++          wf2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(u[k], false);
++          wf2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(u[k], true);
++          wv[t][2 * k] = bf16_pack_fast(lo[0] * sc, lo[1] * sc);
++          wv[t][2 * k + 1] = bf16_pack_fast(hi[0] * sc, hi[1] * sc);
++        }
++      }
++#ifndef G2DROP
++#define G2DROP 0   // timing only: 1 = skip the MFMAs + LDS reads of the last 16-row group (wrong results; measures one group's cost)
++#endif
++#pragma unroll
++      for (int g = 0; g < 8; ++g) {
++        if (g < ngx - ((G2DROP && ngx > 1) ? 1 : 0)) {
++          wu4 b0, b1;
++          if constexpr (DIR) { b0 = ad[b][g < NGD2 ? g : 0][0]; b1 = ad[b][g < NGD2 ? g : 0][1]; }
++          else {
++            const uint8_t* bp = sb + (g * 16 + j) * XROW + q * 32;
++            b0 = *reinterpret_cast<const wu4*>(bp);
++            b1 = *reinterpret_cast<const wu4*>(bp + 16);
++          }
++          const uint32_t bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
++#ifndef G2IL
++#define G2IL 0   // 1: G2 MFMA order k outer, tile inner (4 independent accumulators back to back)
++#endif
++#pragma unroll
++          for (int t_ = 0; t_ < 16; ++t_) {
++            const int t = G2IL ? (t_ & 3) : (t_ >> 2), k = G2IL ? (t_ >> 2) : (t_ & 3);
++            {
++              const ws4 av = __builtin_bit_cast(ws4, ((unsigned long)wv[t][2 * k + 1] << 32) | wv[t][2 * k]);
++              const ws4 bvv = __builtin_bit_cast(ws4, ((unsigned long)bv[2 * k + 1] << 32) | bv[2 * k]);
++#ifdef G2_NOMFMA
++              acc[t][g][k] += __builtin_bit_cast(float, (unsigned)(av[0] ^ bvv[1]));
++#else
++              acc[t][g] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(av, bvv, acc[t][g], 0, 0, 0);
++#endif
++            }
++          }
++        }
++      }
++    };
++#if G2F8
++    for (int ks0 = 0; ks0 < NKS2; ks0 += 6) {   // 6 k-steps = 12 chunks = one act-block (3) x w2-block (4) period
++      st2(ks0, 0, IC<0>{}); st2(ks0 + 1, 1, IC<1>{}); st2(ks0 + 2, 0, IC<2>{});
++      st2(ks0 + 3, 1, IC<3>{}); st2(ks0 + 4, 0, IC<4>{}); st2(ks0 + 5, 1, IC<5>{});
++    }
++#elif G2U > 0
++    static_assert(NKS2 % (WNB2 * G2U) == 0, "G2U must divide the k-step count");
++    for (int ks0 = 0; ks0 < NKS2; ks0 += WNB2 * G2U) {
++#pragma unroll
++      for (int u = 0; u < G2U; ++u)
++#pragma unroll
++        for (int b = 0; b < WNB2; ++b) st2(ks0 + WNB2 * u + b, b, IC<0>{});
++    }
++#else
++#pragma unroll
++    for (int b = 0; b < WNB2; ++b) st2(b, b, IC<0>{});
++    for (int ks0 = WNB2; ks0 < NKS2; ks0 += WNB2) {
++#pragma unroll
++      for (int b = 0; b < WNB2; ++b) st2(ks0 + b, b, IC<0>{});
++    }
++#endif
++#ifdef TSX
++    if (a.ts && tid == 0) a.ts[blockIdx.x * TSW + 7] = __builtin_amdgcn_s_memrealtime();
++#endif
++    const float esc = G2_FAST ? sw2[nblk * 12 + (k2p(23, r2) >> 1)] * (W2CV ? 1.0f : 0x1p19f) : 1.0f;   // 2^119 / 2^100
++#ifndef EPI_LDS
++#define EPI_LDS 1
++#endif
++    if (EPI_LDS) {
++      // epilogue: weighted bf16 tile -> LDS (64 rows x 256 features per half), then 512 B contiguous row pushes
++      // (16 B per lane) into the owner's comb[par][t][k] slot
++      constexpr int OROW = 528;
++      uint8_t* ob = &stg[0][0];
++      const int s256 = 256 * s;
++#ifndef EPIC
++#define EPIC 1
++#endif
++      // EPIC: row codes and weights staged in LDS once, so the push loop has no global loads (a vmcnt wait
++      // for a load issued after remote stores would drain every earlier store's XGMI ack: one round trip per iteration)
++      int* s_code = (int*)lds;
++      float* s_lw = lds + WRC;
++      if (EPIC) {
++        for (int i = tid; i < nrow; i += NTH) {
++          const int code = a.list[e * MAXROWS + pb + i];
++          s_code[i] = code;
++          s_lw[i] = a.lw[e * MAXROWS + pb + i] * (G2F8 ? sat[i * 17 + 16] : 1.f);   // esc differs per wave (nblk); G2F8: x last act-block scale
++          const int sr = code >> 16, t_ = (code >> 3) & 255, k_ = code & 7;
++          s_dst[i] = (unsigned long long)(a.comb[(a.dbg & 1) ? a.rank : sr] + (((size_t)par * MAXT + t_) * 8 + k_) * H + s256);
++        }
++      }
++      if (tid < 8) s_cfl[tid] = (unsigned long long)a.cflag[tid];
++      lds_sync();
++#pragma unroll
++      for (int gh = 0; gh < 8; gh += 4) {
++        if (gh * 16 < nrow) {
++#pragma unroll
++          for (int gg = 0; gg < 4; ++gg) {
++            const int g = gh + gg;
++            if (g < ngx) {
++              const int lr = g * 16 + j;
++              const float wt = lr < nrow ? (EPIC ? s_lw[lr] : a.lw[e * MAXROWS + pb + lr]) * esc : 0.f;
++#pragma unroll
++              for (int t = 0; t < 4; ++t) {
++                const wf4 v = acc[t][g] * wt;
++                *reinterpret_cast<uint2*>(ob + (gg * 16 + j) * OROW + (64 * w + 16 * t + 4 * q) * 2) =
++                    make_uint2(bf16_pack(v[0], v[1]), bf16_pack(v[2], v[3]));
++              }
++            }
++          }
++          lds_sync();
++#if TSW > 8
++          if (gh == 0 && a.ts && tid == 0) a.ts[blockIdx.x * TSW + 8] = __builtin_amdgcn_s_memrealtime();
++#endif
++          const int nr = min(64, nrow - gh * 16);
++#ifndef ROTP
++#define ROTP 1
++#endif
++          const int rot = ROTP ? (s * nr) >> 4 : 0;   // CTAs of an expert start at different rows (spread dest ranks)
++#ifndef CQ8
++#define CQ8 1   // combine payload: int8 + one fp32 scale per CQG features (slot (t,k): 4096 B data, then fp32 scales at +4096)
++#endif
++#if CQ8 && (!EPIC || !EPI_LDS)
++#error "CQ8 needs EPIC=1 and EPI_LDS=1"
++#endif
++#if CQ8 && EPIC
++          for (int i = tid; i < nr * 16; i += NTH) {
++            int r = (i >> 4) + rot; r = r >= nr ? r - nr : r;
++            const int c = i & 15;   // features 16c .. 16c+15 of this CTA's 256-slice; group of 32 = lanes c, c^1
++            const uint4 p0 = *reinterpret_cast<const uint4*>(ob + r * OROW + c * 32);
++            const uint4 p1 = *reinterpret_cast<const uint4*>(ob + r * OROW + c * 32 + 16);
++            const unsigned pw[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
++            float f[16];
++            float am = 0.f;
++#pragma unroll
++            for (int u = 0; u < 8; ++u) {
++              f[2 * u] = __uint_as_float(pw[u] << 16); f[2 * u + 1] = __uint_as_float(pw[u] & 0xffff0000u);
++              am = fmaxf(am, fmaxf(fabsf(f[2 * u]), fabsf(f[2 * u + 1])));
++            }
++#ifndef CQG
++#define CQG 16   // features per fp32 scale (16: one per lane, the 16 lanes of a row write one full 64 B scale line)
++#endif
++            if (CQG == 32) am = fmaxf(am, __shfl_xor(am, 1));
++            const float inv = am > 0.f ? 127.f / am : 0.f;
++            unsigned qw[4];
++#pragma unroll
++            for (int u = 0; u < 4; ++u) {
++              unsigned wd = 0;
++#pragma unroll
++              for (int v = 0; v < 4; ++v) wd |= ((unsigned)(int)__builtin_rintf(f[4 * u + v] * inv) & 0xffu) << (8 * v);
++              qw[u] = wd;
++            }
++#ifdef __HIP_DEVICE_COMPILE__
++            uint8_t* sb8 = (uint8_t*)s_dst[gh * 16 + r] - 2 * s256;   // slot base
++            *(__attribute__((address_space(1))) v4u*)(unsigned long long)(sb8 + s256 + 16 * c) = v4u{qw[0], qw[1], qw[2], qw[3]};
++            if (CQG == 16) *(__attribute__((address_space(1))) float*)(unsigned long long)(sb8 + 4096 + 4 * ((s256 >> 4) + c)) = am * (1.f / 127.f);
++            else if ((c & 1) == 0) *(__attribute__((address_space(1))) float*)(unsigned long long)(sb8 + 4096 + 4 * ((s256 >> 5) + (c >> 1))) = am * (1.f / 127.f);
++#endif
++          }
++#else
++          for (int i = tid; i < nr * 32; i += NTH) {
++            int r = (i >> 5) + rot; r = r >= nr ? r - nr : r;
++            const int c = i & 31;
++#if EPIC
++            bf16_t* dst = (bf16_t*)s_dst[gh * 16 + r] + c * 8;
++#else
++            const int code = a.list[e * MAXROWS + pb + gh * 16 + r];
++            const int sr = code >> 16, t_ = (code >> 3) & 255, k_ = code & 7;
++            bf16_t* dst = a.comb[(a.dbg & 1) ? a.rank : sr] + (((size_t)par * MAXT + t_) * 8 + k_) * H + s256 + c * 8;
++#endif
++            const uint4 pv = *reinterpret_cast<const uint4*>(ob + r * OROW + c * 16);
++#if EPIC
++#ifdef __HIP_DEVICE_COMPILE__
++#ifndef PNT
++#define PNT 0   // dev: 1 = remote push stores nontemporal
++#endif
++            if (PNT) __builtin_nontemporal_store(v4u{pv.x, pv.y, pv.z, pv.w}, (__attribute__((address_space(1))) v4u*)(unsigned long long)dst);
++            else *(__attribute__((address_space(1))) v4u*)(unsigned long long)dst = v4u{pv.x, pv.y, pv.z, pv.w};   // global, not flat: no lgkmcnt coupling
++#endif
++#else
++            *reinterpret_cast<uint4*>(dst) = pv;
++#endif
++          }
++#endif
++          lds_sync();
++        }
++      }
++#ifdef EPITS
++      if (a.ts && tid == 0) a.ts[blockIdx.x * 8 + 1] = __builtin_amdgcn_s_memrealtime();
++#endif
++    } else {
++    // epilogue: weighted bf16 push of out features [nb0 + 16t + 4q, +4) of row lr into its owner slot
++  #pragma unroll
++      for (int g = 0; g < 8; ++g) {
++        if (g < ngx) {
++          const int lr = g * 16 + j;
++          if (lr < nrow) {
++            const int code = a.list[e * MAXROWS + pb + lr];
++            const float wt = a.lw[e * MAXROWS + pb + lr] * esc;
++            const int sr = code >> 16, t_ = (code >> 3) & 255, k_ = code & 7;
++            bf16_t* dst = a.comb[(a.dbg & 1) ? a.rank : sr] + (((size_t)par * MAXT + t_) * 8 + k_) * H + nb0 + 4 * q;
++  #pragma unroll
++            for (int t = 0; t < 4; ++t) {
++              const wf4 v = acc[t][g] * wt;
++              uint2 pv = make_uint2(bf16_pack(v[0], v[1]), bf16_pack(v[2], v[3]));
++              *(uint2*)(dst + 16 * t) = pv;
++            }
++          }
++        }
++      }
++    }
++    };
++#ifndef G2T
++#define G2T 1   // 1: GEMM2 pass instantiated per exact group count (1..4), generic guarded path otherwise
++#endif
++    if (G2T && ng == 1) g2pass(IC<1>{});
++    else if (G2T && ng == 2) g2pass(IC<2>{});
++    else if (G2T && ng == 3) g2pass(IC<3>{});
++    else if (G2T && ng == 4) g2pass(IC<4>{});
++#ifndef G2N56
++#define G2N56 1   // 1: exact G2 instantiations for 5 and 6 row groups (were the generic runtime-guarded NG=8 path)
++#endif
++    else if (G2N56 && ng == 5) g2pass(IC<5>{});
++    else if (G2N56 && ng == 6) g2pass(IC<6>{});
++    else if (G2N78 && ng == 7) g2pass(IC<7>{});
++    else g2pass(IC<8>{});
++    if (pb + WRC < R) lds_sync();
++  }
++  if (G2PFD > 0 && g2pf == 0x9e3779b9u && R < 0) a.st[0] = g2pf;   // keep the warm loads alive
++}
++
++// ------------------------------------------------------------------------------------------------
++#ifndef HELP
++#define HELP 0     // 1: helper sets (idle CTAs) take rows [T, R) of the 3 heaviest local experts (G1+G2 on their own heap act)
++#endif
++#ifndef HMIN
++#define HMIN 128   // HELP only when M >= HMIN
++#endif
++#ifndef HTM
++#define HTM 0      // T rule: 0 max(4th count, ceil(R/2)); 1 rounded up to 16 rows; 2 also helper rows <= HMAXR
++#endif
++#ifndef HMAXR
++#define HMAXR 32
++#endif
++#define HB_FLAG 0
++#define HB_INFO 256
++#define HB_D1 1024
++#define HB_D2 2048
++#define HB_LIST 4096
++#define HB_LW 6144
++#define HB_ACT 8192
++#define HB_SIZE (HB_ACT + 3 * WRC * INTER * 2)
++#if XP && (KS || HELP || DIRECTX != 1 || PCL)
++#error "XP needs KS=0 HELP=0 DIRECTX=1 PCL=0 (and HWK=0)"
++#endif
++__global__ void __launch_bounds__(NTH, 1) mega_moe_kernel(Args a) {
++  __shared__ int s_hc[16], s_hs[2], s_hT[2];
++  __shared__ int s_i[64];
++  __shared__ float s_f[16];
++  __shared__ unsigned s_u[4];
++  __shared__ float s_l[128], s_v[TOPK];
++  const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
++  const int b = blockIdx.x, rank = a.rank, M = a.M, NB = a.NB;
++#ifndef EARLYLD
++#define EARLYLD 0   // token CTAs issue the x row and logits loads together with the epoch load (3 loads in flight, not in series)
++#endif
++  uint4 ex0 = {}, ex1 = {};
++  float elg = 0.f;
++  if (EARLYLD && b < M) {
++    const uint4* xp = (const uint4*)(a.x + (size_t)b * H + 16 * tid);
++    ex0 = xp[0]; ex1 = xp[1];
++    if (tid < 128) elg = a.logits[b * 128 + tid];
++  }
++  if (tid == 0) s_u[0] = a.st[b];
++  __syncthreads();
++  const unsigned ep = s_u[0], tgt = ep + 1, par = ep & 1;
++  __syncthreads();
++  TS(0);
++
++  // ============================ front: token b ============================
++  if (b < M) {
++    // top-8 by parallel rank counting (no serial shuffle chain); ties broken by lower index
++#if XFIRST
++    const uint4* xp = (const uint4*)(a.x + (size_t)b * H + 16 * tid);
++    uint4 r0 = EARLYLD ? ex0 : xp[0], r1 = EARLYLD ? ex1 : xp[1];
++#endif
++#ifndef FPP
++#define FPP 0   // front: meta/dflag peer pointers loaded up front (a per-lane pointer load after the x pushes waited vmcnt(0) = one extra XGMI round trip)
++#endif
++    int* mptr = FPP ? a.meta[(tid >> 4) & 7] : nullptr;
++    int* fptr = FPP ? a.dflag[tid & 7] : nullptr;
++    if (tid < 128) s_l[tid] = EARLYLD ? elg : a.logits[b * 128 + tid];
++    __syncthreads();
++    if (tid < 128) {
++      const float l = s_l[tid];
++      int rk = 0;
++#pragma unroll 8
++      for (int jj = 0; jj < 128; jj++) { const float lj = s_l[jj]; rk += (lj > l) || (lj == l && jj < tid); }
++      if (rk < TOPK) { s_i[rk] = tid; s_v[rk] = l; }
++    }
++    __syncthreads();
++    if (tid == 0) {
++      float sum = 0.f, e[TOPK];
++#pragma unroll
++      for (int k = 0; k < TOPK; k++) { e[k] = __expf(s_v[k] - s_v[0]); sum += e[k]; }
++      int mask = 0;
++#pragma unroll
++      for (int k = 0; k < TOPK; k++) { s_f[k] = e[k] / sum; mask |= 1 << (s_i[k] >> 4); }
++      s_i[8] = mask;
++    }
++    // quant: thread handles cols 16*tid .. +16
++#if !XFIRST
++    const uint4* xp = (const uint4*)(a.x + (size_t)b * H + 16 * tid);
++    uint4 r0 = xp[0], r1 = xp[1];
++#endif
++    float f[16];
++    unsigned w[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
++#pragma unroll
++    for (int i = 0; i < 8; i++) { f[2 * i] = __uint_as_float(w[i] << 16); f[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u); }
++    float am = 0.f;
++#pragma unroll
++    for (int i = 0; i < 16; i++) am = fmaxf(am, fabsf(f[i]));
++    am = fmaxf(am, __shfl_xor(am, 1)); am = fmaxf(am, __shfl_xor(am, 2)); am = fmaxf(am, __shfl_xor(am, 4));
++    float scale = fmaxf(am, 1e-10f) / 240.f, inv = 1.f / scale;
++    uint4 q;
++    q.x = pack4_fp8(f[0] * inv, f[1] * inv, f[2] * inv, f[3] * inv);
++    q.y = pack4_fp8(f[4] * inv, f[5] * inv, f[6] * inv, f[7] * inv);
++    q.z = pack4_fp8(f[8] * inv, f[9] * inv, f[10] * inv, f[11] * inv);
++    q.w = pack4_fp8(f[12] * inv, f[13] * inv, f[14] * inv, f[15] * inv);
++    __syncthreads();
++    TS(7);
++    if (FPP) asm volatile("" : "+v"(mptr), "+v"(fptr));   // materialise both before the remote stores
++    const int mask = s_i[8];
++    const size_t slot = ((size_t)par * 8 + rank) * MAXT + b;
++#pragma unroll
++#ifndef ROTD
++#define ROTD 1
++#endif
++    for (int d0 = 0; d0 < 8; d0++) {
++      const int d = ROTD ? ((d0 + rank + b) & 7) : d0;   // spread dest ranks over the links
++      if (mask & (1 << d)) {
++        *(uint4*)(a.recv_x[d] + slot * H + 16 * tid) = q;
++        if ((tid & 7) == 0) a.recv_s[d][slot * 32 + (tid >> 3)] = scale;
++      }
++    }
++    if (tid < 128) {
++      int d = tid >> 4, wi = tid & 15;
++      (FPP ? mptr : a.meta[d])[slot * 16 + wi] = wi < 8 ? s_i[wi] : __float_as_int(s_f[wi - 8]);
++    }
++    xcd_release();
++    __syncthreads();
++    if (tid < 8) st_sys((FPP ? fptr : a.dflag[tid]) + rank * MAXT + b, (int)tgt);
++  }
++
++  TS(1);
++  const int x = b & 7, j = b >> 3;
++  const int e0 = 2 * x, e1 = 2 * x + 1;
++  // warm L2/MALL with this CTA's first G1 weight k-blocks while HBM is idle (dispatch/list/gather window)
++#ifndef NPF
++#define NPF 2
++#endif
++  unsigned pfx = 0;
++  if (NPF > 0 && j < 32) {
++    const int e = 2 * x + (j >> 4), s = j & 15;
++    const rsrc_t rp = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
++    const int vw = ((tid >> 6) * 6 * 64 + (tid & 63)) * 16;
++#pragma unroll
++    for (int kb = 0; kb < NPF; ++kb)
++#pragma unroll
++      for (int i = 0; i < 6; ++i) pfx ^= __builtin_amdgcn_raw_buffer_load_b32(rp, vw, k1p(kb, rot1_of(e, s)) * W1_KB * 16 + i * 1024, 0);
++  }
++#ifndef W2M
++#define W2M 8     // idle CTAs (j >= 32) warm w2 k-steps WNB2-1 .. WNB2-1+W2M of their XCD streams into MALL from kernel start (line-stride b32)
++#endif
++#ifndef W2MMIN
++#define W2MMIN 0  // W2MS=1: warm only when M >= W2MMIN
++#endif
++#ifndef W2MMAX
++#define W2MMAX 32    // warm only when M <= W2MMAX (on c1b4743 the warm costs t64 ~3% in the UT, helps t32)
++#endif
++#ifndef W2MAUX
++#define W2MAUX 0
++#endif
++#ifndef W2MS
++#define W2MS 1    // 1: one b32 load per 128 B line (8 KB per wave instruction), 24 waves per XCD, 32 instructions in flight
++#endif
++#ifndef W1M
++#define W1M 8     // >0: the idle CTAs first warm w1 k-blocks NPF .. NPF+W1M of their XCD's 32 streams (line stride)
++#endif
++#ifndef MST
++#define MST 128   // touch stride (bytes) of the idle-CTA MALL warm loads (W1M / W2M with W2MS=1)
++#endif
++#ifndef W1MAUX
++#define W1MAUX W2MAUX
++#endif
++#ifndef W1MMIN
++#define W1MMIN 64
++#endif
++#ifndef W1MB
++#define W1MB 12    // W1M at M >= 128 (12 k-blocks: +1% at t128 vs 8)
++#endif
++  if (W1M > 0 && j >= 32 && j < 38) {
++    const int h = j - 32, wv = tid >> 6, ln = tid & 63;
++    constexpr int UPS = 24576 / (64 * MST);   // touch units per (kb, stream)
++    const int nu = (M >= W1MMIN ? (M >= 128 ? W1MB : W1M) : 0) * 32 * UPS;   // units (kb, stream, part), kb-major
++#pragma unroll 1
++    for (int u0 = h * 4 + wv; u0 < nu; u0 += 24 * 32) {
++      unsigned v[32];
++#pragma unroll
++      for (int i = 0; i < 32; ++i) {
++        const int u = u0 + 24 * i;
++        const int uu = u < nu ? u : u0;
++        const int kb = NPF + uu / (32 * UPS), r = uu % (32 * UPS), st = r / UPS, th = r - UPS * st;
++        const rsrc_t rp = mkrsn(a.w1 + (size_t)((2 * x + (st >> 4)) * 16 + (st & 15)) * W1_CTA * 16, 0x7fffffff);
++        v[i] = __builtin_amdgcn_raw_buffer_load_b32(rp, ln * MST, k1p(kb, rot1_of(2 * x + (st >> 4), st & 15)) * W1_KB * 16 + th * 64 * MST, W1MAUX);
++      }
++#pragma unroll
++      for (int i = 0; i < 32; ++i) pfx ^= v[i];
++    }
++  }
++  if (W2M > 0 && W2MS == 1 && j >= 32 && j < 38) {
++    const int h = j - 32, wv = tid >> 6, ln = tid & 63;
++    constexpr int UPS2 = 16384 / (64 * MST);
++    const int nu = (M >= W2MMIN && M <= W2MMAX ? W2M : 0) * 32 * UPS2;   // units (ks, stream, part), ks-major
++#pragma unroll 1
++    for (int u0 = h * 4 + wv; u0 < nu; u0 += 24 * 32) {
++      unsigned v[32];
++#pragma unroll
++      for (int i = 0; i < 32; ++i) {
++        const int u = u0 + 24 * i;
++        const int uu = u < nu ? u : u0;
++        const int ks = WNB2 - 1 + uu / (32 * UPS2), r = uu % (32 * UPS2), st = r / UPS2, hf = r - UPS2 * st;
++        const rsrc_t rp = mkrsn(a.w2 + (size_t)((2 * x + (st >> 4)) * 16 + (st & 15)) * W2_CTA * 16, 0x7fffffff);
++        v[i] = __builtin_amdgcn_raw_buffer_load_b32(rp, ln * MST, k2p(ks, rot2_of(2 * x + (st >> 4), st & 15)) * W2_KS * 16 + hf * 64 * MST, W2MAUX);
++      }
++#pragma unroll
++      for (int i = 0; i < 32; ++i) pfx ^= v[i];
++    }
++  }
++  if (W2M > 0 && !W2MS && j >= 32 && j < 38) {
++    const int h = j - 32;
++    const int vw = ((tid >> 6) * 4 * 64 + (tid & 63)) * 16;
++    // (ks, stream) pairs, ks-major; this CTA takes pairs p = h, h+6, ...; 8 pairs per batch (32 loads per wave in flight)
++    const int np = W2M * 32;
++#pragma unroll 1
++    for (int p0 = h; p0 < np; p0 += 6 * 8) {
++      unsigned v[8][4];
++#pragma unroll
++      for (int u = 0; u < 8; ++u) {
++        const int p = p0 + 6 * u;
++        const int pp = p < np ? p : h;
++        const int ks = WNB2 - 1 + pp / 32, st = pp & 31;
++        const rsrc_t rp = mkrsn(a.w2 + (size_t)((2 * x + (st >> 4)) * 16 + (st & 15)) * W2_CTA * 16, 0x7fffffff);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) v[u][i] = __builtin_amdgcn_raw_buffer_load_b32(rp, vw, ks * W2_KS * 16 + i * 1024, W2MAUX);
++      }
++#pragma unroll
++      for (int u = 0; u < 8; ++u)
++#pragma unroll
++        for (int i = 0; i < 4; ++i) pfx ^= v[u][i];
++    }
++  }
++  unsigned* cnt1 = a.sync;
++  unsigned* cnt2 = a.sync + 512;
++  unsigned* xflag = a.sync + 1024 + 32 * x;
++  unsigned* xbar = a.sync + 1280 + 32 * x;
++#ifndef W2J0
++#define W2J0 32   // W2MS=2: CTAs j in [W2J0, 38) warm (j >= 16 are never token CTAs or leaders for M <= 128)
++#endif
++#ifndef W2B
++#define W2B 4     // W2MS=2: 8 KB loads per wave per batch
++#endif
++#ifndef W2STOP
++#define W2STOP 3  // W2MS=2: bit0 main CTAs stop at xflag, bit1 idle CTAs (j >= 32) stop at xflag
++#endif
++  if (W2M > 0 && W2MS == 2 && j >= W2J0 && j < 38) {
++    const int wv = tid >> 6, ln = tid & 63;
++    const int nwk = (38 - W2J0) * 4, gw = (j - W2J0) * 4 + wv;
++    const int nu = W2M * 64;   // 8 KB units (ks, stream, half), ks-major
++    const bool stop = (j < 32) ? (W2STOP & 1) : (W2STOP & 2);
++#pragma unroll 1
++    for (int u0 = gw; u0 < nu; u0 += nwk * W2B) {
++      if (stop && __builtin_amdgcn_readfirstlane(ld_agent(xflag)) >= tgt) break;
++      unsigned v[W2B];
++#pragma unroll
++      for (int i = 0; i < W2B; ++i) {
++        const int u = u0 + nwk * i;
++        const int uu = u < nu ? u : u0;
++        const int ks = WNB2 - 1 + (uu >> 6), st = (uu >> 1) & 31, hf = uu & 1;
++        const rsrc_t rp = mkrsn(a.w2 + (size_t)((2 * x + (st >> 4)) * 16 + (st & 15)) * W2_CTA * 16, 0x7fffffff);
++        v[i] = __builtin_amdgcn_raw_buffer_load_b32(rp, ln * 128, ks * W2_KS * 16 + hf * 8192, W2MAUX);
++      }
++#pragma unroll
++      for (int i = 0; i < W2B; ++i) pfx ^= v[i];
++    }
++  }
++
++  // ============================ leader: wait dispatch, build row lists ============================
++  if (j == 0) {
++    int* dfl = a.dflag[rank];
++    if ((HELP || XP) && tid < 16) s_hc[tid] = 0;
++#ifndef PML
++#define PML 0   // 1: each thread polls the flags of its own 4 meta entries and loads an entry's meta as soon as its flag is up
++#endif
++    int4 mv[4][4];
++    const int* mt = a.meta[rank] + (size_t)par * 8 * MAXT * 16;
++    if (PML) {
++      unsigned need = 0, got = 0;
++      const rsrc_t rmt = mkrsn(mt, 8 * MAXT * 64);
++#pragma unroll
++      for (int u = 0; u < 4; u++) {
++        mv[u][0] = mv[u][1] = mv[u][2] = mv[u][3] = make_int4(-1, -1, 0, 0);
++        if (tid * 4 + u < 8 * M) need |= 1u << u;
++      }
++      for (;;) {
++        unsigned nw = 0;
++#pragma unroll
++        for (int u = 0; u < 4; u++) {
++          const int p = tid * 4 + u, s = p / M, t = p - s * M;
++          if (((need & ~got) >> u) & 1u) nw |= (ld_acq_sys(dfl + s * MAXT + t) >= tgt) ? (1u << u) : 0u;
++        }
++#pragma unroll
++        for (int u = 0; u < 4; u++) {
++          const int p = tid * 4 + u, s = p / M, t = p - s * M;
++          if ((nw >> u) & 1u) {   // sc0|sc1 (system scope): a neighbour entry's earlier load must not leave this line stale in a cache
++            const int vo = (s * MAXT + t) * 64;
++            const wu4 m0 = wld4<0x11>(rmt, vo, 0), m1 = wld4<0x11>(rmt, vo, 16), m2 = wld4<0x11>(rmt, vo, 32), m3 = wld4<0x11>(rmt, vo, 48);
++            mv[u][0] = make_int4(m0.x, m0.y, m0.z, m0.w); mv[u][1] = make_int4(m1.x, m1.y, m1.z, m1.w);
++            mv[u][2] = make_int4(m2.x, m2.y, m2.z, m2.w); mv[u][3] = make_int4(m3.x, m3.y, m3.z, m3.w);
++          }
++        }
++        got |= nw;
++        if (__syncthreads_and(got == need)) break;
++        __builtin_amdgcn_s_sleep(SLEEP_SYS);
++      }
++    } else
++    // all flag loads of a round issued together (independent uncached loads), block-wide vote
++    for (;;) {
++      int ok = 1;
++      for (int i = tid; i < 8 * M; i += NTH) {
++        int s = i / M, t = i - s * M;
++        ok &= ld_acq_sys(dfl + s * MAXT + t) >= tgt;
++      }
++      if (__syncthreads_and(ok)) break;
++      __builtin_amdgcn_s_sleep(SLEEP_SYS);
++    }
++    __syncthreads();
++#ifdef FRONTTS
++    TS(14);
++#endif
++    const int P = 8 * M;
++#if XP
++    // all leaders see the same metadata -> the same 16 counts -> the same pairing
++    if (!PML) {
++#pragma unroll
++      for (int u = 0; u < 4; u++) {
++        mv[u][0] = mv[u][1] = make_int4(-1, -1, -1, -1); mv[u][2] = mv[u][3] = make_int4(0, 0, 0, 0);
++        const int p = tid * 4 + u;
++        if (p < P) {
++          const int s = p / M, t = p - s * M;
++          const int4* m4 = (const int4*)(mt + (s * MAXT + t) * 16);
++          mv[u][0] = m4[0]; mv[u][1] = m4[1]; mv[u][2] = m4[2]; mv[u][3] = m4[3];
++        }
++      }
++    }
++#pragma unroll
++    for (int u = 0; u < 4; u++) {
++      if (tid * 4 + u < P) {
++        const int idv[8] = {mv[u][0].x, mv[u][0].y, mv[u][0].z, mv[u][0].w, mv[u][1].x, mv[u][1].y, mv[u][1].z, mv[u][1].w};
++#pragma unroll
++        for (int k = 0; k < 8; k++) { const int l = idv[k] - rank * NLOC; if (l >= 0 && l < NLOC) atomicAdd(&s_hc[l], 1); }
++      }
++    }
++    __syncthreads();
++    if (tid == 0) {
++      int pm[NLOC], cs[NLOC];
++#pragma unroll
++      for (int i = 0; i < NLOC; ++i) { pm[i] = i; cs[i] = s_hc[i] + (XPC ? XPW * ((s_hc[i] + 15) >> 4) : 0); }
++      for (int it = 0; it < XP; ++it) {
++        int L[8], xh = 0, xl = 0;
++        for (int q = 0; q < 8; ++q) { L[q] = cs[pm[2 * q]] + cs[pm[2 * q + 1]]; if (L[q] > L[xh]) xh = q; if (L[q] < L[xl]) xl = q; }
++        int bv = L[xh] - XPT + 1, ba = -1, bb = -1;
++        for (int u = 0; u < 4; ++u) {
++          const int ia = 2 * xh + (u >> 1), ib = 2 * xl + (u & 1);
++          const int nh = L[xh] - cs[pm[ia]] + cs[pm[ib]], nl = L[xl] - cs[pm[ib]] + cs[pm[ia]];
++          const int mm = nh > nl ? nh : nl;
++          if (mm < bv) { bv = mm; ba = ia; bb = ib; }
++        }
++        if (ba < 0) break;
++        const int tq = pm[ba]; pm[ba] = pm[bb]; pm[bb] = tq;
++      }
++      s_i[16] = pm[e0]; s_i[17] = pm[e1];
++    }
++    __syncthreads();
++    const int le0 = s_i[16], le1 = s_i[17];
++#else
++    const int le0 = e0, le1 = e1;
++#endif
++    const int ge0 = rank * NLOC + le0, ge1 = rank * NLOC + le1;
++    int k0[4], k1[4], c0 = 0, c1 = 0;
++    float wv0[4], wv1[4];
++#pragma unroll
++    for (int u = 0; u < 4; u++) {
++      k0[u] = -1; k1[u] = -1; wv0[u] = 0.f; wv1[u] = 0.f;
++      const int p = tid * 4 + u;
++      if (p < P) {
++        const int s = p / M, t = p - s * M;
++        const int4* m4 = (const int4*)(mt + (s * MAXT + t) * 16);
++        const int4 i0 = (PML || XP) ? mv[u][0] : m4[0], i1 = (PML || XP) ? mv[u][1] : m4[1], f0 = (PML || XP) ? mv[u][2] : m4[2], f1 = (PML || XP) ? mv[u][3] : m4[3];
++        const int idv[8] = {i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w};
++        const int wvv[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
++#pragma unroll
++        for (int k = 0; k < 8; k++) {
++          if (idv[k] == ge0) { k0[u] = k; wv0[u] = __int_as_float(wvv[k]); }
++          if (idv[k] == ge1) { k1[u] = k; wv1[u] = __int_as_float(wvv[k]); }
++          if (HELP && M >= HMIN) { const int l = idv[k] - rank * NLOC; if (l >= 0 && l < NLOC) atomicAdd(&s_hc[l], 1); }
++        }
++      }
++      c0 += k0[u] >= 0; c1 += k1[u] >= 0;
++    }
++#if HELP
++    // helper sets: the 3 heaviest local experts (ties: lower index) give rows [T, R) to a 16-CTA helper set made of
++    // idle CTAs (j >= 32, all XCDs); every leader derives the same choice from the same metadata
++    if (M >= HMIN) {
++      __syncthreads();
++      if (tid == 0) {
++        int c[NLOC], ord[4];
++        for (int i = 0; i < NLOC; ++i) c[i] = s_hc[i];
++        unsigned used = 0;
++        for (int r = 0; r < 4; ++r) {
++          int bi = -1, bv = -1;
++          for (int i = 0; i < NLOC; ++i) if (!((used >> i) & 1u) && c[i] > bv) { bv = c[i]; bi = i; }
++          ord[r] = bi; used |= 1u << bi;
++        }
++        const int c3 = c[ord[3]];
++        s_hs[0] = s_hs[1] = -1; s_hT[0] = s_hT[1] = 0x7fffffff;
++        for (int h = 0; h < 3; ++h) {
++          const int e = ord[h], R = c[e];
++          int T = max(c3, (R + 1) / 2);
++          if (HTM == 1) T = (T + 15) & ~15;
++          if (HTM == 2) T = max(T, R - HMAXR);
++          T = min(T, R); T = max(T, R - WRC);
++          if (e == e0) { s_hs[0] = h; s_hT[0] = T; }
++          if (e == e1) { s_hs[1] = h; s_hT[1] = T; }
++          if (e == e0 || e == e1) {   // set info: expert, helper rows
++            int* hi = (int*)(a.hbuf + HB_INFO + h * 64);
++            hi[0] = e; hi[1] = R - T;
++          }
++        }
++      }
++      __syncthreads();
++    }
++#endif
++    // block exclusive scan of c0 and c1 (packed)
++    int* sc = (int*)lds;
++    int v = c0 | (c1 << 16);
++#ifndef WSCAN
++#define WSCAN 1   // wave shuffle scan + one barrier (was 8 rounds x 2 block barriers)
++#endif
++    int incl;
++    if (WSCAN) {
++      int wi = v;
++#pragma unroll
++      for (int o = 1; o < 64; o <<= 1) { const int u = __shfl_up(wi, o); if (lane >= o) wi += u; }
++      if (lane == 63) sc[wave] = wi;
++      __syncthreads();
++      int pre = 0;
++#pragma unroll
++      for (int w2 = 0; w2 < NTH / 64; ++w2) pre += w2 < wave ? sc[w2] : 0;
++      incl = wi + pre;
++    } else {
++    sc[tid] = v;
++    __syncthreads();
++    for (int o = 1; o < NTH; o <<= 1) {
++      int add = tid >= o ? sc[tid - o] : 0;
++      __syncthreads();
++      sc[tid] += add;
++      __syncthreads();
++    }
++    incl = sc[tid];
++    }
++    int excl = incl - v;
++    int o0 = excl & 0xffff, o1 = excl >> 16;
++#pragma unroll
++    for (int u = 0; u < 4; u++) {
++      const int p = tid * 4 + u, s = p / M, t = p - s * M;
++#if HELP
++      if (M >= HMIN) {   // rows at list index >= T of a helped expert also go to its helper set's heap list
++        if (k0[u] >= 0 && o0 >= s_hT[0]) { const int h = s_hs[0], i = o0 - s_hT[0];
++          ((int*)(a.hbuf + HB_LIST + h * 512))[i] = (s << 16) | (t << 3) | k0[u]; ((float*)(a.hbuf + HB_LW + h * 512))[i] = wv0[u]; }
++        if (k1[u] >= 0 && o1 >= s_hT[1]) { const int h = s_hs[1], i = o1 - s_hT[1];
++          ((int*)(a.hbuf + HB_LIST + h * 512))[i] = (s << 16) | (t << 3) | k1[u]; ((float*)(a.hbuf + HB_LW + h * 512))[i] = wv1[u]; }
++      }
++#endif
++      if (k0[u] >= 0) { a.list[le0 * MAXROWS + o0] = (s << 16) | (t << 3) | k0[u]; a.lw[le0 * MAXROWS + o0] = wv0[u]; o0++; }
++      if (k1[u] >= 0) { a.list[le1 * MAXROWS + o1] = (s << 16) | (t << 3) | k1[u]; a.lw[le1 * MAXROWS + o1] = wv1[u]; o1++; }
++    }
++    if (tid == NTH - 1) {
++      int n0_ = incl & 0xffff, n1_ = incl >> 16;
++#if HELP
++      if (M >= HMIN) { n0_ = min(n0_, s_hT[0]); n1_ = min(n1_, s_hT[1]); }
++#endif
++      if (XP) { a.cnt[32 + 4 * x] = le0; a.cnt[33 + 4 * x] = le1; a.cnt[34 + 4 * x] = n0_; a.cnt[35 + 4 * x] = n1_; }
++      else { a.cnt[e0] = n0_; a.cnt[e1] = n1_; }
++    }
++    xcd_release();
++    __syncthreads();
++    if (tid == 0) __hip_atomic_store(xflag, tgt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++#if HELP
++    if (M >= HMIN && tid < 2 && s_hs[tid] >= 0) st_sys((int*)(a.hbuf + HB_FLAG + s_hs[tid] * 64), (int)tgt);   // after xcd_release: list+info are in memory
++#endif
++  }
++
++#ifndef TSX
++  TS(2);
++#endif
++#if W1E
++  wu4 wb[WNBM][6];
++  if (j < 32) {   // first G1 k-block(s) of this CTA's w1 stream issued before the list wait (NPF-warmed lines)
++    const int e = 2 * x + (j >> 4), s = j & 15;
++    const rsrc_t rw1 = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
++    const int vw1 = ((tid >> 6) * 6 * 64 + (tid & 63)) * 16;
++#pragma unroll
++    for (int d = 0; d < WNB1 - 1; ++d)
++#pragma unroll
++      for (int i = 0; i < 6; ++i) wb[d][i] = wld4<2>(rw1, vw1, k1p(d, rot1_of(e, s)) * W1_KB * 16 + i * 1024);
++  }
++#endif
++#ifndef SCE
++#define SCE 1   // 1: GEMM CTAs load their expert's w1/w2 block scales into LDS before the list wait (off the critical path)
++#endif
++  if (SCE && j < 32) {
++    const int e = 2 * x + (j >> 4);
++    for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
++    for (int i = tid; i < 32 * 12; i += NTH) {
++      sw2[i] = a.w2s[e * 32 * 12 + i];
++#if G2RT
++      sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
++#endif
++    }
++  }
++#ifndef W1G
++#define W1G 0     // >0: GEMM CTAs also MALL-warm W1G k-blocks of their own w1 stream (after the idle-CTA range) before the list wait
++#endif
++#ifndef W1GAUX
++#define W1GAUX 2
++#endif
++#ifndef W1GMIN
++#define W1GMIN 0
++#endif
++  if (W1G > 0 && j < 32 && M >= W1GMIN) {
++    const int e = 2 * x + (j >> 4), s = j & 15;
++    const rsrc_t rp = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
++    const int k0 = NPF + (W1M > 0 && M >= W1MMIN ? (M >= 128 ? W1MB : W1M) : 0);
++    constexpr int LPK = 24576 / MST;   // touch lines per k-block
++    constexpr int NWL = W1G > 0 ? (W1G * LPK + NTH - 1) / NTH : 1;
++    unsigned v[NWL];
++#pragma unroll
++    for (int i = 0; i < NWL; ++i) {
++      const int u = tid + NTH * i, uu = u < W1G * LPK ? u : 0, kb = k0 + uu / LPK, ln = uu % LPK;
++      v[i] = kb < NKB1 ? __builtin_amdgcn_raw_buffer_load_b32(rp, ln * MST, k1p(kb, rot1_of(e, s)) * W1_KB * 16, W1GAUX) : 0u;
++    }
++#pragma unroll
++    for (int i = 0; i < NWL; ++i) pfx ^= v[i];
++  }
++  // ============================ XCD gather of received rows ============================
++  if (tid == 0) { while (ld_agent(xflag) < tgt) __builtin_amdgcn_s_sleep(SLEEP_L2); }
++  __syncthreads();
++  xcd_acquire();
++  // PCL: the first pass's row codes are loaded together with the counts (one L2 round trip, not two in series)
++  int pcl[4] = {0, 0, 0, 0};
++  if (PCL && j < 32) {
++    const int e = 2 * x + (j >> 4);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) pcl[i] = a.list[e * MAXROWS + 32 * i + (tid >> 3)];
++  }
++#if XP
++  const int pe0 = a.cnt[32 + 4 * x], pe1 = a.cnt[33 + 4 * x], n0 = a.cnt[34 + 4 * x], n1 = a.cnt[35 + 4 * x];
++#else
++  const int pe0 = e0, pe1 = e1, n0 = a.cnt[e0], n1 = a.cnt[e1];
++#endif
++  if (DIRECTX) {
++    if (tid == 0) __hip_atomic_fetch_add(xbar, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // keep the epoch count
++    if (DIRECTX == 2 && j < 32) {
++      const int e = 2 * x + (j >> 4), s = j & 15;
++      const int R = M >= GATM ? ((j >> 4) ? n1 : n0) : 0;
++      const uint8_t* rxp = a.recv_x[rank] + (size_t)par * 8 * MAXT * H;
++      const float* rsp = a.recv_s[rank] + (size_t)par * 8 * MAXT * 32;
++      for (int i0 = s; i0 < R; i0 += 16 * 8) {
++        uint4 v[8]; float sv[8];
++#pragma unroll
++        for (int u = 0; u < 8; ++u) {
++          const int i = i0 + 16 * u;
++          if (i < R) {
++            const int code = a.list[e * MAXROWS + i];
++            const size_t src = (size_t)(code >> 16) * MAXT + ((code >> 3) & 255);
++            v[u] = *(const uint4*)(rxp + src * H + 16 * tid);
++            sv[u] = tid < 32 ? rsp[src * 32 + tid] : 0.f;
++          }
++        }
++#pragma unroll
++        for (int u = 0; u < 8; ++u) {
++          const int i = i0 + 16 * u;
++          if (i < R) {
++            *(uint4*)(a.A1 + ((size_t)e * MAXROWS + i) * H + 16 * tid) = v[u];
++            if (tid < 32) a.A1s[((size_t)e * MAXROWS + i) * 32 + tid] = sv[u];
++          }
++        }
++      }
++      xcd_release();
++      __syncthreads();
++      if (tid == 0) {
++        unsigned* gc = a.sync + 2048 + 32 * e;
++        __hip_atomic_fetch_add(gc, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++        if (M >= GATM) while (ld_agent(gc) < tgt * 16u) __builtin_amdgcn_s_sleep(SLEEP_L2);
++      }
++      __syncthreads();
++      if (M >= GATM) xcd_acquire();
++    }
++  } else {
++  {
++    const uint8_t* rx = a.recv_x[rank] + (size_t)par * 8 * MAXT * H;
++    const float* rs = a.recv_s[rank] + (size_t)par * 8 * MAXT * 32;
++    for (int r = j; r < n0 + n1; r += NB) {
++      int e = r < n0 ? e0 : e1, i = r < n0 ? r : r - n0;
++      int code = a.list[e * MAXROWS + i];
++      int s = code >> 16, t = (code >> 3) & 255;
++      const size_t src = (size_t)s * MAXT + t;
++      *(uint4*)(a.A1 + ((size_t)e * MAXROWS + i) * H + 16 * tid) = *(const uint4*)(rx + src * H + 16 * tid);
++      if (tid < 32) a.A1s[((size_t)e * MAXROWS + i) * 32 + tid] = rs[src * 32 + tid];
++    }
++  }
++  xcd_release();
++  __syncthreads();
++  if (tid == 0) {
++    __hip_atomic_fetch_add(xbar, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    while (ld_agent(xbar) < tgt * (unsigned)NB) __builtin_amdgcn_s_sleep(SLEEP_L2);
++  }
++  __syncthreads();
++  xcd_acquire();
++  }
++  TS(3);
++  if (TSCLK && b >= M && a.ts && tid == 0) a.ts[b * TSW + 7] = __builtin_amdgcn_s_memtime();   // shader-clock counter (clock = d memtime / d realtime)
++
++#if KS
++  const int kh = n1 > n0 ? 1 : 0, Rh = kh ? n1 : n0, Rl = kh ? n0 : n1;
++  const bool ksp = M >= KSMIN && Rh <= WRC && ((Rh + 15) >> 4) >= KSNG + (M >= 128 ? KSN2 : 0) && (!KSR || ((Rh + 15) >> 4) >= ((Rl + 15) >> 4) + KSR);
++  const bool ksh = KS == 1 && ksp && j >= 32 && j < 38;   // this CTA is a K-split helper of expert 2x+kh
++  const bool ksq = KS == 2 && ksp && j < 32 && (j >> 4) != kh;   // KS=2: the partner expert's CTA s helps slice s after its own G1
++  if (ksh) {
++    for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[(2 * x + kh) * 24 * 32 + i];
++    __syncthreads();
++  }
++#else
++  const bool ksh = false;
++#endif
++  if (j < 32 || ksh) {
++#if XP
++    const int e = (j >> 4) ? pe1 : pe0, s = j & 15;
++#else
++    const int e = 2 * x + (j >> 4), s = j & 15;
++#endif
++    const int R = (j >> 4) ? n1 : n0;
++#if XP
++    if (e != 2 * x + (j >> 4)) {   // moved to another expert: its scales and first w1 k-block (pre-wait copies are the default expert's)
++      if (SCE) {
++        for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
++        for (int i = tid; i < 32 * 12; i += NTH) {
++          sw2[i] = a.w2s[e * 32 * 12 + i];
++#if G2RT
++          sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
++#endif
++        }
++      }
++#if W1E
++      {
++        const rsrc_t rw1 = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
++        const int vw1 = ((tid >> 6) * 6 * 64 + (tid & 63)) * 16;
++#pragma unroll
++        for (int d = 0; d < WNB1 - 1; ++d)
++#pragma unroll
++          for (int i = 0; i < 6; ++i) wb[d][i] = wld4<2>(rw1, vw1, k1p(d, rot1_of(e, s)) * W1_KB * 16 + i * 1024);
++      }
++#endif
++      __syncthreads();
++    }
++#endif
++    if (!SCE) {
++      for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
++      for (int i = tid; i < 32 * 12; i += NTH) {
++      sw2[i] = a.w2s[e * 32 * 12 + i];
++#if G2RT
++      sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
++#endif
++    }
++      __syncthreads();
++    }
++#if !W1E
++    wu4 wb[WNBM][6];
++#endif
++    wu4 wc[WNB2][4];
++#if KS
++    for (int it = 0;; ++it) {
++      int ee = e, ss = s, RR = R, ke = NKB1, ko = 0, km = 0;
++      if (ksh) { ee = 2 * x + kh; ss = j - 32 + 6 * it; RR = Rh; ke = KSH; ko = NKB1 - KSH; km = 2; }
++      else if (ksp && (j >> 4) == kh) { ke = NKB1 - KSH; km = 1; }
++      else if (ksq && it == 1) {
++        ee = 2 * x + kh; RR = Rh; ke = KSH; ko = NKB1 - KSH; km = 2;
++        for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[ee * 24 * 32 + i];   // read after the first stage barrier
++      }
++      ws_g1(a, ee, ss, RR, par, tgt, pcl, wb, wc, ke, ko, km);
++      if (ksq && it == 0) {   // own act complete: arrive at the own G1 join now, then help
++        xcd_release();
++        __syncthreads();
++        if (tid == 0) __hip_atomic_fetch_add(cnt1 + 32 * e, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++        continue;
++      }
++      if (!ksh || j - 32 + 6 * (it + 1) >= 16) break;
++    }
++    if (j < 32 && JR && R > 0) {   // G2 prologue weights (issued in ws_g1 when KS == 0)
++      __builtin_amdgcn_sched_barrier(0);
++      const rsrc_t rw2 = mkrsn(a.w2 + (size_t)(e * 16 + s) * W2_CTA * 16, 0x7fffffff);
++      const int vw2 = ((tid >> 6) * 4 * 64 + (tid & 63)) * 16;
++#pragma unroll
++      for (int d = 0; d < WNB2 - 1; ++d)
++#pragma unroll
++        for (int t = 0; t < 4; ++t) wc[d][t] = wld4<2>(rw2, vw2, k2p(d, rot2_of(e, s)) * W2_KS * 16 + t * 1024);
++      __builtin_amdgcn_sched_barrier(0);
++    }
++#ifdef TSX
++    if (ksh) TS(2);
++#endif
++    if (j < 32) {
++#else
++    ws_g1(a, e, s, R, par, tgt, pcl, wb, wc);
++#endif
++#ifdef TSX
++    TS(2);
++#endif
++#if KS
++    if (!ksq) {
++#endif
++    if (JR && R > 0) asm volatile("s_waitcnt vmcnt(" JRSTR(JRCNT) ")" ::: "memory");
++    else xcd_release();
++    __syncthreads();
++    if (tid == 0) {
++      const unsigned o = __hip_atomic_fetch_add(cnt1 + 32 * e, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      s_u[2] = JW > 0 ? (o + 1u > tgt * 16u - (unsigned)JW) : 0u;
++    }
++#if KS
++    }
++#endif
++#ifndef NPF2
++#define NPF2 0
++#endif
++    if (JW > 0) __syncthreads();
++    if (NPF2 > 0 && !(JW > 0 && s_u[2])) {  // warm the next G2 k-steps into L2 while waiting for the expert's G1 join
++      const rsrc_t rp = mkrsn(a.w2 + (size_t)(e * 16 + s) * W2_CTA * 16, 0x7fffffff);
++      const int vw = ((tid >> 6) * 4 * 64 + (tid & 63)) * 16;
++#pragma unroll
++      for (int ks = WNB2 - 1; ks < WNB2 - 1 + NPF2; ++ks)
++#pragma unroll
++        for (int i = 0; i < 4; ++i) pfx ^= __builtin_amdgcn_raw_buffer_load_b32(rp, vw, ks * W2_KS * 16 + i * 1024, 0);
++    }
++    if (tid == 0) {
++      while (ld_agent(cnt1 + 32 * e) < tgt * 16u) __builtin_amdgcn_s_sleep(SLEEP_L2);
++    }
++    __syncthreads();
++    if (JA) asm volatile("buffer_inv sc0" ::: "memory");
++    else xcd_acquire();
++    TS(4);
++    if (TSCLK && b >= M && a.ts && tid == 0) a.ts[b * TSW + 1] = __builtin_amdgcn_s_memtime();
++    ws_g2(a, e, s, R, par, wc);
++#if TSW > 8
++    TS(9);
++#endif
++    // publish: wait for this CTA's pushes, count per expert; the last CTA raises the per-(token,k) flags
++    xcd_release();
++    __syncthreads();
++#if TSW > 8
++    TS(10);
++#endif
++    if (tid == 0)
++      s_u[1] = (__hip_atomic_fetch_add(cnt2 + 32 * e, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u == tgt * 16u);
++    __syncthreads();
++    if (s_u[1]) {
++#ifndef FLG
++#define FLG 1
++#endif
++      if (FLG && EPIC && R <= WRC) {   // codes of the (single) pass are still in LDS
++        for (int i = tid; i < R; i += NTH) {
++          const int code = ((const int*)lds)[i];
++          const int sr = code >> 16, t = (code >> 3) & 255, k = code & 7;
++          st_sys((int*)s_cfl[sr] + t * 8 + k, (int)tgt);
++        }
++      } else
++      for (int i = tid; i < R; i += NTH) {
++        const int code = a.list[e * MAXROWS + i];
++        const int sr = code >> 16, t = (code >> 3) & 255, k = code & 7;
++        st_sys(a.cflag[sr] + t * 8 + k, (int)tgt);
++      }
++#if TSW > 8
++      TS(12);
++#endif
++    }
++#if KS
++    }   // j < 32
++#endif
++  }
++#ifndef HWK
++#define HWK 0     // >0: the idle CTAs (j >= 32) warm w2 k-steps WNB2-1 .. WNB2-1+HWK of their XCD's 32 streams into L2
++#endif
++#ifndef HWT
++#define HWT 1     // ... once HWT CTAs of the expert have finished GEMM1
++#endif
++  if (HWK > 0 && j >= 32 && j < 38) {
++    const int h = j - 32, e = 2 * x + (h & 1), s0 = h >> 1;
++    if (tid == 0) {
++      while (ld_agent(cnt1 + 32 * e) < (tgt - 1u) * 16u + (unsigned)HWT) __builtin_amdgcn_s_sleep(SLEEP_L2);
++    }
++    __syncthreads();
++    const int vw = ((tid >> 6) * 4 * 64 + (tid & 63)) * 16;
++#pragma unroll 1
++    for (int ks = WNB2 - 1; ks < WNB2 - 1 + HWK; ++ks)
++#pragma unroll 1
++      for (int s = s0; s < 16; s += 3) {
++        const rsrc_t rp = mkrsn(a.w2 + (size_t)(e * 16 + s) * W2_CTA * 16, 0x7fffffff);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) pfx ^= __builtin_amdgcn_raw_buffer_load_b32(rp, vw, ks * W2_KS * 16 + i * 1024, 0);
++      }
++  }
++#if HELP
++  if (M >= HMIN && j >= 32 && j < 38) {
++    const int g = x * 6 + (j - 32), h = g >> 4, s = g & 15;
++    if (h < 3) {
++      if (tid == 0) { while (ld_acq_sys((int*)(a.hbuf + HB_FLAG + h * 64)) < tgt) __builtin_amdgcn_s_sleep(SLEEP_SYS); }
++      __syncthreads();
++      asm volatile("buffer_inv sc0 sc1\n\ts_waitcnt vmcnt(0)" ::: "memory");
++      const int* hi = (const int*)(a.hbuf + HB_INFO + h * 64);
++      const int e = __builtin_amdgcn_readfirstlane((int)ld_acq_sys((int*)hi)), n = __builtin_amdgcn_readfirstlane((int)ld_acq_sys((int*)hi + 1));
++      int* hd1 = (int*)(a.hbuf + HB_D1 + h * 256);
++      int* hd2 = (int*)(a.hbuf + HB_D2 + h * 256);
++      if (n > 0) {
++        for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
++        for (int i = tid; i < 32 * 12; i += NTH) {
++      sw2[i] = a.w2s[e * 32 * 12 + i];
++#if G2RT
++      sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
++#endif
++    }
++        __syncthreads();
++        Args ah = a;
++        ah.list = (int*)(a.hbuf + HB_LIST + h * 512) - e * MAXROWS;
++        ah.lw = (float*)(a.hbuf + HB_LW + h * 512) - e * MAXROWS;
++        ah.act = a.hbuf + HB_ACT + (size_t)h * WRC * INTER * 2 - (size_t)e * MAXROWS * INTER * 2;
++        wu4 hb1[WNBM][6], hc2[WNB2][4];
++        int pclh[4] = {0, 0, 0, 0};
++#if W1E
++        {
++          const rsrc_t rw1 = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
++          const int vw1 = ((tid >> 6) * 6 * 64 + (tid & 63)) * 16;
++#pragma unroll
++          for (int d = 0; d < WNB1 - 1; ++d)
++#pragma unroll
++            for (int i = 0; i < 6; ++i) hb1[d][i] = wld4<2>(rw1, vw1, k1p(d, rot1_of(e, s)) * W1_KB * 16 + i * 1024);
++        }
++#endif
++        ws_g1(ah, e, s, n, par, tgt, pclh, hb1, hc2);
++        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
++        __syncthreads();
++        if (tid == 0) st_sys(hd1 + s, (int)tgt);
++        for (;;) {
++          const int ok = tid < 16 ? (ld_acq_sys(hd1 + tid) >= tgt) : 1;
++          if (__syncthreads_and(ok)) break;
++          __builtin_amdgcn_s_sleep(SLEEP_SYS);
++        }
++        asm volatile("buffer_inv sc0 sc1" ::: "memory");
++        ws_g2(ah, e, s, n, par, hc2);
++        xcd_release();
++        __syncthreads();
++        if (tid == 0) st_sys(hd2 + s, (int)tgt);
++        if (s == 0) {   // set CTA 0 raises the per-(token,k) combine flags of the helper rows once all 16 pushed
++          for (;;) {
++            const int ok = tid < 16 ? (ld_acq_sys(hd2 + tid) >= tgt) : 1;
++            if (__syncthreads_and(ok)) break;
++            __builtin_amdgcn_s_sleep(SLEEP_SYS);
++          }
++          const int* hl = (const int*)(a.hbuf + HB_LIST + h * 512);
++          for (int i = tid; i < n; i += NTH) {
++            const int code = __hip_atomic_load((int*)hl + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++            const int sr = code >> 16, t = (code >> 3) & 255, k = code & 7;
++            st_sys(a.cflag[sr] + t * 8 + k, (int)tgt);
++          }
++        }
++      }
++    }
++  }
++#endif
++  if (pfx == 0x9e3779b9u && ep == 0xffffffffu) a.st[b] = pfx;  // keep the prefetch loads alive
++  TS(5);
++  // ============================ combine: token b ============================
++#ifndef PCOMB
++#define PCOMB 0
++#endif
++#if CQ8 && PCOMB
++#error "CQ8 needs PCOMB=0 (bf16 progressive combine)"
++#endif
++  if (PCOMB && b < M) {   // progressive combine: accumulate each (t,k) slot as soon as its flag is up
++    float acc[16];
++#pragma unroll
++    for (int c = 0; c < 16; c++) acc[c] = 0.f;
++    const bf16_t* cb = a.comb[rank] + ((size_t)par * MAXT + b) * 8 * H + 16 * tid;
++    int* cf = a.cflag[rank] + b * 8;
++    unsigned done = 0;
++    for (;;) {
++      unsigned rdy = 0;
++#pragma unroll
++      for (int k = 0; k < 8; k++) rdy |= (ld_acq_sys(cf + k) >= tgt) ? (1u << k) : 0u;   // uniform address per k
++      rdy = __builtin_amdgcn_readfirstlane(rdy);
++      const unsigned nw = rdy & ~done;
++#pragma unroll
++      for (int k = 0; k < 8; k++) {
++        if (nw & (1u << k)) {
++          uint4 u0 = *(const uint4*)(cb + (size_t)k * H), u1 = *(const uint4*)(cb + (size_t)k * H + 8);
++          unsigned w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
++#pragma unroll
++          for (int i = 0; i < 8; i++) { acc[2 * i] += __uint_as_float(w[i] << 16); acc[2 * i + 1] += __uint_as_float(w[i] & 0xffff0000u); }
++        }
++      }
++      done |= nw;
++      if (done == 0xffu) break;
++      __builtin_amdgcn_s_sleep(SLEEP_SYS);
++    }
++#if TSW > 8
++    TS(13);
++#endif
++    unsigned o[8];
++#pragma unroll
++    for (int i = 0; i < 8; i++) o[i] = (unsigned)f2bf(acc[2 * i]) | ((unsigned)f2bf(acc[2 * i + 1]) << 16);
++    uint4* op = (uint4*)(a.out + (size_t)b * H + 16 * tid);
++    op[0] = make_uint4(o[0], o[1], o[2], o[3]);
++    op[1] = make_uint4(o[4], o[5], o[6], o[7]);
++  }
++  if (!PCOMB && b < M) {
++#ifndef SLEEP_CMB
++#define SLEEP_CMB SLEEP_SYS   // s_sleep between combine flag polls
++#endif
++#ifndef CMB1
++#define CMB1 0   // 1: only wave 0 polls the combine flags; the other waves wait at one barrier
++#endif
++    if (CMB1) {
++      if (wave == 0) {
++        for (;;) {
++          const bool ok = lane < 8 ? (ld_acq_sys(a.cflag[rank] + b * 8 + lane) >= tgt) : true;
++          if (__builtin_amdgcn_ballot_w64(!ok) == 0) break;
++          __builtin_amdgcn_s_sleep(SLEEP_CMB);
++        }
++      }
++      __syncthreads();
++    } else
++    for (;;) {
++      int ok = tid < 8 ? (ld_acq_sys(a.cflag[rank] + b * 8 + tid) >= tgt) : 1;
++      if (__syncthreads_and(ok)) break;
++      __builtin_amdgcn_s_sleep(SLEEP_CMB);
++    }
++#if TSW > 8
++    TS(13);
++#endif
++    float acc[16];
++#pragma unroll
++    for (int c = 0; c < 16; c++) acc[c] = 0.f;
++    const bf16_t* cb = a.comb[rank] + ((size_t)par * MAXT + b) * 8 * H + 16 * tid;
++    if (CQ8 && EPIC) {
++      const uint8_t* cq = (const uint8_t*)cb - 32 * tid;   // slot (t,k) base: cq + k * 2H
++      uint4 qv[8]; float qs[8];
++#pragma unroll
++      for (int k = 0; k < 8; k++) { qv[k] = *(const uint4*)(cq + (size_t)k * 2 * H + 16 * tid); qs[k] = *(const float*)(cq + (size_t)k * 2 * H + 4096 + 4 * (CQG == 16 ? tid : (tid >> 1))); }
++#pragma unroll
++      for (int k = 0; k < 8; k++) {
++        const unsigned w[4] = {qv[k].x, qv[k].y, qv[k].z, qv[k].w};
++#pragma unroll
++        for (int i = 0; i < 16; i++) acc[i] += (float)(int)(signed char)(w[i >> 2] >> (8 * (i & 3))) * qs[k];
++      }
++    } else
++#pragma unroll
++    for (int k = 0; k < 8; k++) {
++      uint4 u0 = *(const uint4*)(cb + (size_t)k * H), u1 = *(const uint4*)(cb + (size_t)k * H + 8);
++      unsigned w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
++#pragma unroll
++      for (int i = 0; i < 8; i++) { acc[2 * i] += __uint_as_float(w[i] << 16); acc[2 * i + 1] += __uint_as_float(w[i] & 0xffff0000u); }
++    }
++    unsigned o[8];
++#pragma unroll
++    for (int i = 0; i < 8; i++) o[i] = (unsigned)f2bf(acc[2 * i]) | ((unsigned)f2bf(acc[2 * i + 1]) << 16);
++    uint4* op = (uint4*)(a.out + (size_t)b * H + 16 * tid);
++    op[0] = make_uint4(o[0], o[1], o[2], o[3]);
++    op[1] = make_uint4(o[4], o[5], o[6], o[7]);
++  }
++  __syncthreads();
++  TS(6);
++  if (tid == 0) a.st[b] = tgt;
++}
++
++// XCD probe: records the hardware XCC id of each block
++__global__ void xcc_probe(int* out) {
++  if (threadIdx.x == 0) {
++    unsigned v;
++    asm volatile("s_getreg_b32 %0, hwreg(HW_REG_XCC_ID)" : "=s"(v));
++    out[blockIdx.x] = (int)(v & 0xf);
++  }
++}
++
++static Args g_args;
++static int g_dbg = 0;
++void set_dbg(int64_t v) { g_dbg = (int)v; }
++
++void setup(std::vector<int64_t> recv_x, std::vector<int64_t> recv_s, std::vector<int64_t> meta,
++           std::vector<int64_t> dflag, std::vector<int64_t> comb, std::vector<int64_t> cflag,
++           int64_t A1, int64_t A1s, int64_t act, int64_t acts, int64_t list, int64_t lw, int64_t cnt,
++           int64_t sync, int64_t st, int64_t rank, int64_t NB, int64_t hbuf) {
++  g_args.hbuf = (uint8_t*)hbuf;
++  for (int i = 0; i < 8; i++) {
++    g_args.recv_x[i] = (uint8_t*)recv_x[i]; g_args.recv_s[i] = (float*)recv_s[i];
++    g_args.meta[i] = (int*)meta[i]; g_args.dflag[i] = (int*)dflag[i];
++    g_args.comb[i] = (bf16_t*)comb[i]; g_args.cflag[i] = (int*)cflag[i];
++  }
++  g_args.A1 = (uint8_t*)A1; g_args.A1s = (float*)A1s; g_args.act = (uint8_t*)act; g_args.acts = (float*)acts;
++  g_args.list = (int*)list; g_args.lw = (float*)lw; g_args.cnt = (int*)cnt;
++  g_args.sync = (unsigned*)sync; g_args.st = (unsigned*)st; g_args.rank = (int)rank; g_args.NB = (int)NB;
++}
++
++void run(int64_t x, int64_t logits, int64_t out, int64_t w1, int64_t w1s, int64_t w2, int64_t w2s, int64_t M, int64_t ts) {
++  Args a = g_args;
++  a.ts = (unsigned long long*)ts;
++  a.dbg = g_dbg;
++  a.x = (const bf16_t*)x; a.logits = (const float*)logits; a.out = (bf16_t*)out;
++  a.w1 = (const uint8_t*)w1; a.w1s = (const float*)w1s; a.w2 = (const uint8_t*)w2; a.w2s = (const float*)w2s;
++  a.M = (int)M;
++  hipLaunchKernelGGL(mega_moe_kernel, dim3(8 * a.NB), dim3(NTH), 0, at::cuda::getCurrentCUDAStream(), a);
++}
++
++void probe(int64_t out, int64_t nblk) {
++  hipLaunchKernelGGL(xcc_probe, dim3(nblk), dim3(64), 0, at::cuda::getCurrentCUDAStream(), (int*)out);
++}
++
++#if G2F8 && (KS || HELP || XH || G2D || AX2 || ROTK || (WNB2 != 2 && WNB2 != 3) || !EPIC || !EPI_LDS || DIRECTX != 1 || XCP || !G1SC || !G2RT || G2_FAST != 1)
++#error "G2F8 needs the default single-pass-table path (KS HELP XH G2D AX2 ROTK XCP WD1H off, WNB2 2, EPIC/EPI_LDS/G1SC/G2RT on)"
++#endif
++#if SS2 && (XX2 || XH || XCP || !G1SC || WNB1 != 2)
++#error "SS2 needs XX2=0 XH=0 XCP=0 G1SC=1 WNB1=2"
++#endif
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
++  m.def("setup", &setup);
++  m.def("run", &run);
++  m.def("probe", &probe);
++  m.def("set_dbg", &set_dbg);
++  m.attr("w2lay") = G2F8 ? 1 : ((G2_FAST && W2ENC) ? 2 : 0);
++}
+diff --git a/kernel_src/region.py b/kernel_src/region.py
+index ba0d099..1fba23c 100644
+--- a/kernel_src/region.py
++++ b/kernel_src/region.py
+@@ -1,81 +1,151 @@
+-"""THE SEAM (the only editable file; helper files may be added under kernel_src/).
+-
+-L3 MegaKernel region "mega MoE": one Qwen3-235B-A22B MoE layer, expert parallel EP=8, fp8 block-scale, runs once
+-PER RANK (each rank is its own process, one GPU each; torch.distributed (gloo + nccl) and the mori shmem symmetric
+-heap (process group "default") are initialised before region() is ever called).
+-Model: hidden 4096, moe_intermediate 1536, 128 experts, top-8 (softmax, renormalised), SiLU(gate) * up.
+-Per rank: 16 local experts (global ids rank*16 .. rank*16+15), M tokens of its own.
+-
+-    w, ids = top-8 of softmax(ctx.logits), renormalised               (router GEMM is outside the region)
+-    every token goes to the ranks owning its 8 experts (expert parallel dispatch over the 8 GPUs)
+-    expert e: h = x_e @ w1[e]^T ([., 3072] = gate 1536 | up 1536);  a = silu(gate) * up;  y_e = a @ w2[e]^T
+-    out[t] = sum_j w[t, j] * y_{ids[t, j]}[t]   (combined back on the token's own rank)
+-    fp8 e4m3fnuz weights with 128x128 block scales: ctx.w1 [16, 3072, 4096] / ctx.w1_scale [16, 24, 32],
+-    ctx.w2 [16, 4096, 1536] / ctx.w2_scale [16, 32, 12]  (this rank's 16 experts, w ~= q * scale)
+-region(ctx) must return out bf16 [M, 4096] (this rank's tokens, same order as ctx.x).  It must be CUDA-graph
+-capturable; the first call per buffer set is eager, so lazy init (weight re-layout, communication handles) may go
+-there.  Per-set derived state may be cached in ctx under keys starting with "_".
+-
+-ORIGINAL path below (sglang's ROCm route: mori EP dispatch/combine + aiter fused_moe), 8 kernels per rank:
+-topk_softmax, per-1x128 fp8 act quant, mori EpDispatchIntraNode, moe_sorting x2 (opus), partial_transpose (a1
+-scales), 1-stage ASM fmoe (GEMM1 + SiLU*up + GEMM2, fp8 blockscale), mori EpCombineIntraNode.
++"""mono lane: the whole EP8 MoE layer as ONE persistent HIP kernel per rank (kernel_src/mega_moe.hip).
++
++topk+renorm, 1x128 fnuz fp8 quant, P2P dispatch into static [parity][src][token] slots of the mori shmem
++symmetric heap (uncached) with monotone epoch flags, in-kernel per-expert row lists, fp8 128x128 block-scale
++GEMM1+SiLU*up (fp8 intermediate, fp32 scale per (row, 96 features)) -> fp8 GEMM2 (fp32 accumulation), weighted int8 (fp32 scale per 16 features) P2P push into the token owner's
++[token][k] slot, per-(token,k) flags, owner sums -> bf16 out.  Graph-capturable: one launch, no host sync.
+ """
++import os
++from pathlib import Path
++
+ import torch
+ 
+-import aiter
+-from aiter import ActivationType, QuantType, dtypes
+-from aiter.fused_moe import fused_moe, fused_topk
+-from aiter.ops.shuffle import shuffle_weight
++_DIR = Path(__file__).resolve().parent
++_S = {}
++NB = int(os.environ.get("MONO_NB", "38"))      # blocks per XCD (8 XCDs, 1 block/CU)
++MAXT = 128
++
+ 
+-_OPS = {}
++# calls with m <= MLO_M launch a second build of the same kernel with these extra defines (still one launch per call):
++# SS2 (G1 x staged 2 k-blocks per LDS buffer, one barrier per 2 k-blocks, passes with 2..4 row groups) helps t32/t64
++# (+0.5-1.4%) but shifts HBM share away from the critical NG5/6 experts at m=128 (-0.3%), so m=128 keeps the base build
++MLO = "SS2=1,SS2LO=2"
++MLO_M = 64
+ 
+ 
+-def _mori_op(ctx):
+-    """One mori dispatch/combine handle per process (its symmetric buffers are allocated once)."""
++def _build(extra=()):
++    from torch.utils.cpp_extension import load
++    defs = [d for d in os.environ.get("MONO_DEFS", "").split(",") if d] + [d for d in extra if d]   # MONO_DEFS: dev arms only (unset in UT)
++    tag = "".join(c if c.isalnum() else "_" for c in "_".join(defs))
++    # MFMA dst/srcC in arch VGPRs (not AGPRs): removes most v_accvgpr_read/write around the per-k-block scale FMAs
++    xf = [] if "MFMAV=0" in defs else ["-mllvm", "-amdgpu-mfma-vgpr-form"]
++    return load(name="gf_mega_moe_r9C" + (("_" + tag) if tag else ""), sources=[str(_DIR / "mega_moe.hip")],
++                extra_cuda_cflags=["-O3", "--offload-arch=gfx942"] + xf + ["-D" + d for d in defs], verbose=False)
++
++
++def _state(ctx):
++    s = _S.get("s")
++    if s is not None:
++        return s
+     import mori
+-    key = (ctx["hidden"], ctx["n_local"], ctx["topk"], ctx["max_tokens_per_rank"])
+-    if key not in _OPS:
+-        cfg = mori.ops.EpDispatchCombineConfig(
+-            data_type=dtypes.fp8, rank=ctx["rank"], world_size=ctx["world_size"],
+-            hidden_dim=ctx["hidden"], scale_dim=ctx["hidden"] // 128,
+-            scale_type_size=torch.float32.itemsize, max_token_type_size=torch.bfloat16.itemsize,
+-            max_num_inp_token_per_rank=ctx["max_tokens_per_rank"],
+-            num_experts_per_rank=ctx["n_local"], num_experts_per_token=ctx["topk"],
+-            warp_num_per_block=16, block_num=80,
+-            kernel_type=mori.ops.EpDispatchCombineKernelType.IntraNode,
+-            gpu_per_node=ctx["world_size"], quant_type="none")
+-        _OPS[key] = mori.ops.EpDispatchCombineOp(cfg)
+-    return _OPS[key]
+-
+-
+-def _prep(ctx):
+-    p = ctx.get("_prep")
+-    if p is None:
+-        rank, n_local = ctx["rank"], ctx["n_local"]
+-        mask = torch.zeros(ctx["num_experts"], dtype=dtypes.i32, device="cuda")
+-        mask[rank * n_local:(rank + 1) * n_local] = 1
+-        p = ctx["_prep"] = dict(
+-            w1=shuffle_weight(ctx["w1"].contiguous()),          # aiter preshuffled layout
+-            w2=shuffle_weight(ctx["w2"].contiguous()),
+-            mask=mask, quant=aiter.get_hip_quant(QuantType.per_1x128), op=_mori_op(ctx))
+-    return p
++    global NB
++    for d in os.environ.get("MONO_DEFS", "").split(","):   # dev arms only: XNB=<n> blocks per XCD
++        if d.startswith("XNB="):
++            NB = int(d[4:])
++    mod = _build()
++    lo = [] if "NOMLO=1" in os.environ.get("MONO_DEFS", "").split(",") else MLO.split(",")
++    modlo = _build(lo) if lo else mod
++    rank, ws = ctx["rank"], ctx["world_size"]
++    assert ws == 8 and ctx["max_tokens_per_rank"] <= MAXT
++    H = ctx["hidden"]
++    sizes = dict(recv_x=2 * 8 * MAXT * H, recv_s=2 * 8 * MAXT * 32 * 4, meta=2 * 8 * MAXT * 16 * 4,
++                 dflag=8 * MAXT * 4, comb=2 * MAXT * 8 * H * 2, cflag=MAXT * 8 * 4,
++                 help=8192 + 3 * 128 * 1536 * 2)
++    offs, tot = {}, 0
++    for k, v in sizes.items():
++        offs[k] = tot
++        tot += (v + 4095) // 4096 * 4096
++    torch.cuda.synchronize()
++    base = mori.shmem.shmem_malloc(tot)
++    assert base != 0
++    buf = torch.as_tensor(mori.shmem.MoriShmemBuffer(base, tot, torch.uint8), device="cuda")
++    buf.zero_()
++    torch.cuda.synchronize()
++    peers = [base if p == rank else mori.shmem.shmem_ptr_p2p(base, rank, p) for p in range(8)]
++    assert all(p != 0 for p in peers)
++    pp = {k: [p + offs[k] for p in peers] for k in sizes}
++    dev = "cuda"
++    loc = dict(
++        A1=torch.empty(16 * 1024 * H, dtype=torch.uint8, device=dev),
++        A1s=torch.zeros(16 * 32 * 1024, dtype=torch.float32, device=dev),
++        act=torch.empty(16 * 1024 * 1536, dtype=torch.bfloat16, device=dev),
++        acts=torch.zeros(16 * 48 * 1024, dtype=torch.float32, device=dev),
++        list=torch.zeros(16 * 1024, dtype=torch.int32, device=dev),
++        lw=torch.zeros(16 * 1024, dtype=torch.float32, device=dev),
++        cnt=torch.zeros(64, dtype=torch.int32, device=dev),
++        sync=torch.zeros(4096, dtype=torch.int32, device=dev),
++        st=torch.zeros(8 * NB, dtype=torch.int32, device=dev),
++        ts=torch.zeros(8 * NB * 8, dtype=torch.int64, device=dev))
++    if any(d.startswith("XCHF") for d in os.environ.get("MONO_DEFS", "").split(",")):   # dev timing arm only: realistic fp8 x in A1
++        g = torch.Generator(device=dev).manual_seed(1)
++        loc["A1"].view(torch.float8_e4m3fnuz).copy_((torch.randn(loc["A1"].numel(), device=dev, generator=g) * 60).clamp(-240, 240).to(torch.float8_e4m3fnuz))
++        loc["A1s"].fill_(0.01)
++    # XCD placement check: the kernel assumes block b runs on XCD b % 8
++    xcc = torch.full((8 * NB,), -1, dtype=torch.int32, device=dev)
++    mod.probe(xcc.data_ptr(), 8 * NB)
++    torch.cuda.synchronize()
++    exp = torch.arange(8 * NB, device=dev, dtype=torch.int32) % 8
++    assert torch.equal(xcc, exp), f"XCD mapping differs: {xcc[:16].tolist()}"
++    sargs = (pp["recv_x"], pp["recv_s"], pp["meta"], pp["dflag"], pp["comb"], pp["cflag"],
++             loc["A1"].data_ptr(), loc["A1s"].data_ptr(), loc["act"].data_ptr(), loc["acts"].data_ptr(),
++             loc["list"].data_ptr(), loc["lw"].data_ptr(), loc["cnt"].data_ptr(), loc["sync"].data_ptr(),
++             loc["st"].data_ptr(), rank, NB, pp["help"][rank])
++    mod.setup(*sargs)
++    if modlo is not mod:
++        modlo.setup(*sargs)   # same buffers and epoch counters: either build can run any call
++    mori.shmem.shmem_barrier_all()
++    torch.cuda.synchronize()
++    s = _S["s"] = dict(mod=mod, modlo=modlo, _setup_args=sargs, buf=buf, loc=loc, ts=loc["ts"],
++                       tsp=loc["ts"].data_ptr() if os.environ.get("MONO_TS") == "1" else 0)
++    return s
++
++
++def _shuffle_w1(w1):
++    """[16, 3072, 4096] fp8 -> per (expert, cta s, k-block, wave, tile, v, lane) 16-byte chunks (gemm_first layout)."""
++    ne = w1.shape[0]
++    s = torch.arange(16).view(16, 1, 1, 1)
++    w = torch.arange(4).view(1, 4, 1, 1)
++    i = torch.arange(16).view(1, 1, 1, 16)
++    fb = 96 * s + 24 * w
++    r0 = (fb + i).expand(16, 4, 1, 16)
++    r1 = (1536 + fb + i).expand(16, 4, 1, 16)
++    r2 = torch.where(i < 8, fb + 16 + i, 1536 + fb + 16 + (i - 8)).expand(16, 4, 1, 16)
++    idx = torch.cat([r0, r1, r2], dim=2).reshape(-1).to(w1.device)
++    u = w1.view(torch.uint8)[:, idx]
++    u = u.view(ne, 16, 4, 3, 16, 32, 4, 2, 16)                          # e s w t i kb q v b
++    return u.permute(0, 1, 5, 2, 3, 7, 6, 4, 8).contiguous().view(-1)   # e s kb w t v q i b
++
++
++def _shuffle_w2(w2, lay=0):
++    """[16, 4096, 1536] fp8 -> per (expert, cta s, k-step 64, wave, tile, lane) 16-byte chunks.
++    lay 1 (fp8 GEMM2): lane q's 16 bytes are k = 8q..8q+7 and 32+8q..32+8q+7 of the k-step (MFMA 16x16x32 order)."""
++    ne = w2.shape[0]
++    if lay == 1:
++        u = w2.view(torch.uint8).view(ne, 16, 4, 4, 16, 24, 2, 4, 8)   # e s w t i ks h q bb
++        return u.permute(0, 1, 5, 2, 3, 7, 4, 6, 8).contiguous().view(-1)   # e s ks w t q i h bb
++    u = w2.view(torch.uint8).view(ne, 16, 4, 4, 16, 24, 4, 16)          # e s w t i ks q b
++    u = u.permute(0, 1, 5, 2, 3, 6, 4, 7).contiguous().view(-1)         # e s ks w t q i b
++    if lay == 2:   # byte bits s eeee mmm -> s e0 m2 m1 m0 e3 e2 e1 (kernel W2ENC remap: bf16 hi = b&0x87, lo = (b<<1)&0xf0)
++        u = (u & 0x80) | ((u & 0x0F) << 3) | ((u >> 4) & 0x07)
++    return u
++
++
++def _weights(ctx, lay):
++    key = "_wp%d" % lay
++    w = ctx.get(key)
++    if w is None:   # one-time per buffer set: per-CTA contiguous weight streams
++        w = ctx[key] = (_shuffle_w1(ctx["w1"].contiguous()), _shuffle_w2(ctx["w2"].contiguous(), lay))
++    return w
+ 
+ 
+ def region(ctx):
+-    p = _prep(ctx)
++    s = _state(ctx)
++    w1p, w2p = _weights(ctx, getattr(s["mod"], "w2lay", 0))
+     x, logits = ctx["x"], ctx["logits"]
+     m = x.shape[0]
+-    # 1: top-k softmax (renormalised)
+-    topk_w, topk_ids = fused_topk(x, logits, ctx["topk"], True)
+-    # 2: per-token, per-128-column fp8 activation quant
+-    x_q, x_scale = p["quant"](x, quant_dtype=dtypes.fp8)
+-    # 3: mori EP dispatch (intra-node P2P)
+-    recv_x, recv_w, recv_scale, recv_ids, recv_num = p["op"].dispatch(x_q, topk_w, x_scale, topk_ids)
+-    # 4-7: aiter fused_moe (moe_sorting x2, scale transpose, 1-stage ASM fp8 blockscale GEMM1+SiLU*up+GEMM2)
+-    y = fused_moe(recv_x, p["w1"], p["w2"], recv_w, recv_ids, p["mask"],
+-                  activation=ActivationType.Silu, quant_type=QuantType.per_128x128,
+-                  w1_scale=ctx["w1_scale"], w2_scale=ctx["w2_scale"], a1_scale=recv_scale,
+-                  num_local_tokens=recv_num, dtype=torch.bfloat16)
+-    # 8: mori EP combine (weighted rows were summed in fused_moe; combine sums the per-rank partials)
+-    out = p["op"].combine(y, None, topk_ids)[0]
+-    return out[:m]
++    out = ctx.get("_out")
++    if out is None or out.shape[0] != m:
++        out = ctx["_out"] = torch.empty(m, x.shape[1], dtype=torch.bfloat16, device=x.device)
++    (s["modlo"] if m <= MLO_M else s["mod"]).run(x.data_ptr(), logits.data_ptr(), out.data_ptr(), w1p.data_ptr(), ctx["w1_scale"].data_ptr(),
++                 w2p.data_ptr(), ctx["w2_scale"].data_ptr(), m, s["tsp"])
++    return out

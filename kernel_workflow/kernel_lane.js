@@ -2645,6 +2645,29 @@ const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, autho
   verified_score: score, launches, closed: !!closed, note, next,
   best_valid: valid ? { score: valid, launches: valid_n } : null }));
 let megaKbSeeds = [], megaSeedChecks = [], megaDelivered = {};
+// Offline knowledge shipped with the workflow (knowledge/mega/kb, scripts/mega_kb.py): verified code addressed by the
+// operator's signature (op, shape, split, gfx). An exact match is a seed lane like a stored version; a related one
+// (same op, another shape or split) is only listed to the lead (RELATED), never applied. mega_kb=off reads nothing.
+const MEGA_KB = ['off', 'related'].includes(String(A.mega_kb || '')) ? String(A.mega_kb) : 'on';
+const MEGA_KB_DIR = String(A.mega_kb_dir || `${WORKFLOW_DIR}/knowledge/mega/kb`);
+let megaRelated = [], megaKbRead = false;
+async function megaReadKb() {
+  if (megaKbRead || MEGA_KB === 'off' || !KERNEL_PATH_ORIG) return;
+  megaKbRead = true;
+  const r = await megaRun(`python3 ${WORKFLOW_DIR}/scripts/mega_kb.py resolve --root ${shq(MEGA_KB_DIR)} ` +
+    `--case ${shq(KERNEL_PATH_ORIG)} --gfx ${GFX || 'gfx942'} --out ${EVAL_DIR}/kb_mega` +
+    `${MEGA_KB === 'related' ? ' --related-only' : ''}`, 'mega:kb');
+  let j = {};
+  try { j = JSON.parse(String((r && r.out) || '').trim().split('\n').pop()); } catch (e) { return; }
+  for (const e of j.exact || []) {
+    const dir = `mega-${e.rung}-launch`, have = megaKbSeeds.find((k) => k.direction === dir);
+    if (have && Number(have.speedup) >= e.speedup) continue;
+    if (have) megaKbSeeds.splice(megaKbSeeds.indexOf(have), 1);
+    megaKbSeeds.push({ id: `kb_${e.rung}l`, patch: e.patch, speedup: e.speedup, direction: dir, exp_dir: '' });
+  }
+  megaRelated = (j.exact || []).length ? [] : (j.related || []);
+  log(`Mega: offline knowledge ${j.reason || '?'}: ${(j.exact || []).length} exact, ${megaRelated.length} related.`);
+}
 // Headroom: each verified speedup as the share it reaches of the lead's lower bound for the target case.
 let megaFloor = null;
 const megaFloorPct = (score) => {
@@ -2910,6 +2933,7 @@ const MEGA_STRATEGY = {
       }
       return { positive_control: pool };
     })();
+    if (round === 1) await megaReadKb();
     if (round === 1 && megaKbSeeds.length && !megaLanes.some((l) => l.seed)) {   // stored versions, verified here
       const ed = shq(megaEditable().join(','));
       for (const k of megaKbSeeds) {
@@ -2946,6 +2970,7 @@ const MEGA_STRATEGY = {
       TURN_S: megaTurn(round),
       BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score, per_case: megaBest.per_case },
       FLOOR: megaFloor && { ...megaFloor, best_pct: megaBest ? megaFloorPct(megaBest.score) : null },
+      ...(round === 1 && megaRelated.length ? { RELATED: megaRelated } : {}),
       BASELINE_PER_CASE, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS, LANE_MIN_ATTEMPTS: MEGA_MIN_ATTEMPTS,
       MINUTES_LEFT: Number.isFinite(pre.left) ? Math.round(pre.left / 60) : null, COMMANDMENT,
       SKILL_DIR: WORKFLOW_DIR,

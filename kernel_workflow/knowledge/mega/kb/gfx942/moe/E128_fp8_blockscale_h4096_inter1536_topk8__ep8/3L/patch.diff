@@ -1,0 +1,2809 @@
+diff --git a/kernel_src/ep_exchange.hip b/kernel_src/ep_exchange.hip
+new file mode 100644
+index 0000000..ff3dc04
+--- /dev/null
++++ b/kernel_src/ep_exchange.hip
+@@ -0,0 +1,1362 @@
++// Low-latency intra-node EP=8 dispatch / combine (exchange lane).
++//
++// One symmetric (mori shmem, uncached) region per rank, same layout on every rank:
++//   RX  [NR*MAXT, H]   fp8   dispatched tokens; row = src*m + t  (src rank, its token t)
++//   RS  [NR*MAXT, 32]  f32   their 1x128 scales
++//   RI  [NR*MAXT, 8]   i32   their topk ids (written for EVERY (token, peer) pair -> rows [0, 8m) always defined)
++//   RW  [NR*MAXT, 8]   f32   their topk weights
++//   CS  [NR*MAXT, H]   bf16  combine staging on the token OWNER; slot = q*MAXT + t (q = expert rank)
++//   FL  dispatch counters [NR] u32 | combine counters [NR] u32  (counter[src], monotone, reset-free)
++// Payload x/scale is only sent to ranks that own >=1 of the token's experts (dedup per destination
++// rank); ids/weights (64 B) go to every rank so that rows [0, 8m) are always valid for moe_sorting
++// (non-routed rows carry only non-local ids -> masked out).
++//
++// Synchronisation (graph-capture safe, back-to-back safe):
++//   - device epochs in a local ctrl[2]: dispatch uses e = ctrl[0]+1 and publishes ctrl[1] = e; combine
++//     uses e = ctrl[1] and publishes ctrl[0] = e (each counter is written by the OTHER kernel, so no block
++//     of a kernel can see its own epoch change).
++//   - each block of the BPP blocks bound to peer p bumps p's counter[myrank] once after its stores
++//     (release, system scope); the receiver waits counter[src] >= e*BPP for all src.
++//   - single-buffered staging is safe: every rank talks to every rank in every dispatch and combine, so
++//     a sender's call N+1 write is ordered after the receiver's call N consumption (see report).
++#include <hip/hip_runtime.h>
++#include <hip/hip_bf16.h>
++#include <stdint.h>
++#include <torch/extension.h>
++#include <ATen/hip/HIPContext.h>
++#include "epx_device.h"
++
++namespace epx {
++
++constexpr int H = 4096;
++constexpr int TOPK = 8;
++constexpr int NR = 8;
++constexpr int MAXT = 128;
++constexpr int NLOC = 16;
++constexpr int SDIM = H / 128;
++constexpr int ROWS = NR * MAXT;
++
++constexpr size_t OFF_RX = 0;
++constexpr size_t OFF_RS = OFF_RX + (size_t)ROWS * H;
++constexpr size_t OFF_RI = OFF_RS + (size_t)ROWS * SDIM * 4;
++constexpr size_t OFF_RW = OFF_RI + (size_t)ROWS * TOPK * 4;
++constexpr size_t OFF_CS = OFF_RW + (size_t)ROWS * TOPK * 4;
++constexpr size_t OFF_FL = OFF_CS + (size_t)ROWS * H * 2;
++constexpr size_t OFF_PROF = OFF_FL + 4096;          // debug timestamps (EPX_PROF): [blk][8] u64
++constexpr size_t TOTAL = OFF_PROF + 512 * 8 * 8;
++#ifndef EPX_PROF
++#define EPX_PROF 0
++#endif
++#if EPX_PROF
++#define PROF(slot) do { if (threadIdx.x == 0) reinterpret_cast<uint64_t*>(P.base[rank] + OFF_PROF)[blockIdx.x * 8 + (slot)] = wall_clock64(); } while (0)
++#else
++#define PROF(slot) do {} while (0)
++#endif
++
++#ifndef EPX_BPP
++#define EPX_BPP 16
++#endif
++#ifndef EPX_CBPP
++#define EPX_CBPP 16
++#endif
++constexpr int BPP = EPX_BPP;    // dispatch blocks per destination peer
++constexpr int CBPP = EPX_CBPP;  // combine push blocks per destination peer
++constexpr int NTHR = 256;
++// every producer kernel adds a total of DTOT (dispatch) / CTOT (combine) to each peer's counter[src] per call
++// (blocks add DTOT/nblocks), so kernels with different grids can be mixed under one epoch sequence.
++constexpr unsigned DTOT = 1024;
++constexpr unsigned CTOT = 1024;
++
++struct Peers {
++  char* base[NR];
++};
++
++#ifndef EPX_EARLY_SORT
++#define EPX_EARLY_SORT 0
++#endif
++#ifndef EPX_FENCE
++#define EPX_FENCE 2
++#endif
++typedef unsigned v4u __attribute__((ext_vector_type(4)));
++
++// remote payload store: plain (FENCE 0/1) or write-through system-coherent sc0|sc1 (FENCE 2)
++__device__ __forceinline__ void st_remote(uint4* p, uint4 v) {
++#if EPX_FENCE == 2
++  v4u x = {v.x, v.y, v.z, v.w};
++  // s_nop 1: the hazard recognizer does not see inline asm; a VALU write of the data VGPRs of a >64-bit
++  // VMEM store needs wait states (gfx94x VMEM-store-data hazard), else the store sends the new values.
++  asm volatile("global_store_dwordx4 %0, %1, off sc0 sc1\n\ts_nop 1" ::"v"(p), "v"(x) : "memory");
++#else
++  *p = v;
++#endif
++}
++__device__ __forceinline__ void st_remote(uint2* p, uint2 v) {
++#if EPX_FENCE == 2
++  typedef unsigned v2u __attribute__((ext_vector_type(2)));
++  v2u x = {v.x, v.y};
++  asm volatile("global_store_dwordx2 %0, %1, off sc0 sc1" ::"v"(p), "v"(x) : "memory");
++#else
++  *p = v;
++#endif
++}
++__device__ __forceinline__ void st_remote(int* p, int v) {
++#if EPX_FENCE == 2
++  asm volatile("global_store_dword %0, %1, off sc0 sc1" ::"v"(p), "v"(v) : "memory");
++#else
++  *p = v;
++#endif
++}
++__device__ __forceinline__ void st_remote(float* p, float v) { st_remote(reinterpret_cast<int*>(p), __float_as_int(v)); }
++
++// per-thread part of the block release (before __syncthreads)
++__device__ __forceinline__ void release_sys() {
++#if EPX_FENCE == 0
++  __threadfence_system();
++#else
++  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
++#endif
++}
++// block leader part (after __syncthreads, before the counter atomic)
++__device__ __forceinline__ void release_leader() {
++#if EPX_FENCE == 1
++  __threadfence_system();
++#endif
++}
++
++__device__ __forceinline__ unsigned ld_sys(unsigned* p) {
++  return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++}
++
++// acquire after a wait: invalidate only (no L2 write-back as in __threadfence_system's release half)
++#ifndef EPX_SLP
++#define EPX_SLP 1
++#endif
++#ifndef EPX_ACQ
++#define EPX_ACQ 1
++#endif
++__device__ __forceinline__ void acquire_sys() {
++#if EPX_ACQ
++  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
++#else
++  __threadfence_system();
++#endif
++}
++
++__device__ __forceinline__ void wait_ge(unsigned* p, unsigned target) {
++  while ((int)(ld_sys(p) - target) < 0) {
++    __builtin_amdgcn_s_sleep(EPX_SLP);
++  }
++}
++
++constexpr int BM = 32;
++struct SortOut {
++  int* sorted_ids;
++  float* sorted_w;
++  int* sorted_eids;
++  int* num_valid;
++  int pad_empty;
++};
++// NT threads (template), MAXC = 1024/NT row chunks per thread; all ids/weights are loaded up front (one
++// UC-memory round trip), chunk c covers rows [c*NT, (c+1)*NT).
++template <int NT>
++__device__ __noinline__ void sort_rows(const int* rid, const float* rw, int rows, int rank, SortOut so) {
++  constexpr int MAXC = 1024 / NT;
++  constexpr int WPC = NT / 64;
++  __shared__ unsigned long long bal[NLOC][16];
++  __shared__ int start[NLOC + 1], cnt[NLOC], pre[NLOC][16];
++  const int tid = threadIdx.x, lane = tid & 63, wv = tid >> 6;
++  const int nchunk = (rows + NT - 1) / NT;
++  int4 iv[MAXC][2];
++  float4 fv[MAXC][2];
++#pragma unroll
++  for (int c = 0; c < MAXC; ++c) {
++    const int r = c * NT + tid;
++    if (c < nchunk && r < rows) {
++      iv[c][0] = reinterpret_cast<const int4*>(rid)[2 * r];
++      iv[c][1] = reinterpret_cast<const int4*>(rid)[2 * r + 1];
++      fv[c][0] = reinterpret_cast<const float4*>(rw)[2 * r];
++      fv[c][1] = reinterpret_cast<const float4*>(rw)[2 * r + 1];
++    } else {
++      iv[c][0] = iv[c][1] = make_int4(-1, -1, -1, -1);
++    }
++  }
++  unsigned bits[MAXC];
++#pragma unroll
++  for (int c = 0; c < MAXC; ++c) {
++    const int id8[8] = {iv[c][0].x, iv[c][0].y, iv[c][0].z, iv[c][0].w,
++                        iv[c][1].x, iv[c][1].y, iv[c][1].z, iv[c][1].w};
++    unsigned b = 0;
++#pragma unroll
++    for (int j = 0; j < TOPK; ++j) {
++      const int le = id8[j] - rank * NLOC;
++      if ((unsigned)le < (unsigned)NLOC) b |= 1u << le;
++    }
++    bits[c] = b;
++    if (c < nchunk) {
++#pragma unroll
++      for (int le = 0; le < NLOC; ++le) {
++        unsigned long long bb = __ballot((b >> le) & 1u);
++        if (lane == 0) bal[le][c * WPC + wv] = bb;
++      }
++    }
++  }
++  __syncthreads();
++  const int ngrp = nchunk * WPC;
++  // every LDS chain below is a set of independent loads (no serial dependent-latency loops)
++  if (tid < NLOC * 16) {
++    const int le = tid >> 4, g = tid & 15;
++    int c = 0, tot = 0;
++#pragma unroll
++    for (int w = 0; w < 16; ++w) {
++      const int pc = w < ngrp ? __popcll(bal[le][w]) : 0;
++      c += w < g ? pc : 0;
++      tot += pc;
++    }
++    pre[le][g] = c;
++    if (g == 0) cnt[le] = tot;
++  }
++  __syncthreads();
++  if (tid <= NLOC) {
++    int acc = 0;
++#pragma unroll
++    for (int le = 0; le < NLOC; ++le) {
++      const int cc = cnt[le];
++      int pc = (cc + BM - 1) / BM * BM;
++      if (cc == 0 && so.pad_empty) pc = BM;
++      acc += le < tid ? pc : 0;
++    }
++    start[tid] = acc;
++    if (tid == NLOC) {
++      so.num_valid[0] = acc;
++      so.num_valid[1] = rows;
++    }
++  }
++  __syncthreads();
++  const unsigned long long lt = (1ull << lane) - 1ull;
++#pragma unroll
++  for (int c = 0; c < MAXC; ++c) {
++    const int r = c * NT + tid;
++    if (bits[c] == 0) continue;
++    const int g = c * WPC + wv;
++    const int id8[8] = {iv[c][0].x, iv[c][0].y, iv[c][0].z, iv[c][0].w,
++                        iv[c][1].x, iv[c][1].y, iv[c][1].z, iv[c][1].w};
++    const float w8[8] = {fv[c][0].x, fv[c][0].y, fv[c][0].z, fv[c][0].w,
++                         fv[c][1].x, fv[c][1].y, fv[c][1].z, fv[c][1].w};
++#pragma unroll
++    for (int j = 0; j < TOPK; ++j) {
++      const int le = id8[j] - rank * NLOC;
++      if ((unsigned)le >= (unsigned)NLOC) continue;
++      const int pos = start[le] + pre[le][g] + __popcll(bal[le][g] & lt);
++      so.sorted_ids[pos] = r | (j << 24);
++      so.sorted_w[pos] = w8[j];
++    }
++  }
++  const int padv = rows | (TOPK << 24);
++  for (int i = tid; i < NLOC * BM; i += NT) {
++    const int le = i / BM, k = i % BM;
++    const int pidx = start[le] + cnt[le] + k;
++    if (pidx < start[le + 1]) {
++      so.sorted_ids[pidx] = padv;
++      so.sorted_w[pidx] = 0.f;
++    }
++  }
++  const int nblk = start[NLOC] / BM;
++  for (int bk = tid; bk < nblk; bk += NT) {
++    int le = 0;
++#pragma unroll
++    for (int l = 1; l < NLOC; ++l) le += start[l] <= bk * BM ? 1 : 0;
++    so.sorted_eids[bk] = le;
++  }
++}
++
++// block release + arrival signal to peer p; block 0 then waits for all NR peers and publishes the
++// combine epoch.
++__device__ __forceinline__ void dispatch_tail(const Peers& P, char* pb, int* ctrl, unsigned e, int rank,
++                                              int m = 0, const SortOut* so = nullptr) {
++  release_sys();
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    release_leader();
++    unsigned* cnt = reinterpret_cast<unsigned*>(pb + OFF_FL) + rank;
++    __hip_atomic_fetch_add(cnt, DTOT / BPP, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  }
++  PROF(5);
++  if (blockIdx.x == 0) {
++#if EPX_EARLY_SORT
++    if (so != nullptr && so->sorted_ids != nullptr) {
++      // ids/weights carry their own per-peer counter (slot 2NR+src): sort while x is still in flight
++      if (threadIdx.x < NR) {
++        unsigned* icnt = reinterpret_cast<unsigned*>(P.base[rank] + OFF_FL) + 2 * NR + threadIdx.x;
++        wait_ge(icnt, e * (unsigned)BPP);
++        acquire_sys();
++      }
++      __syncthreads();
++      sort_rows<NTHR>(reinterpret_cast<const int*>(P.base[rank] + OFF_RI),
++                      reinterpret_cast<const float*>(P.base[rank] + OFF_RW), NR * m, rank, *so);
++      PROF(7);
++    }
++#endif
++    if (threadIdx.x < NR) {
++      unsigned* mycnt = reinterpret_cast<unsigned*>(P.base[rank] + OFF_FL) + threadIdx.x;
++      wait_ge(mycnt, e * DTOT);
++      acquire_sys();
++    }
++    __syncthreads();
++    PROF(6);
++    if (threadIdx.x == 0) ctrl[1] = (int)e;
++    if (!EPX_EARLY_SORT && so != nullptr && so->sorted_ids != nullptr)
++    {
++      sort_rows<NTHR>(reinterpret_cast<const int*>(P.base[rank] + OFF_RI),
++                reinterpret_cast<const float*>(P.base[rank] + OFF_RW), NR * m, rank, *so);
++#if EPX_PROF
++      __syncthreads();
++#endif
++      PROF(7);
++    }
++  }
++}
++
++// ------------------------------------------------------------------------------------------- dispatch
++__global__ void __launch_bounds__(NTHR) dispatch_kernel(const uint4* __restrict__ xq,
++                                                        const float* __restrict__ xs,
++                                                        const int* __restrict__ ids,
++                                                        const float* __restrict__ w, Peers P,
++                                                        int* ctrl, int m, int rank) {
++  const int p = blockIdx.x % NR;
++  const int sub = blockIdx.x / NR;
++  const int lane = threadIdx.x & 63;
++  const int wave = threadIdx.x >> 6;
++  constexpr int W = NTHR / 64;
++  const unsigned e = (unsigned)ctrl[0] + 1u;
++  char* pb = P.base[p];
++  PROF(4);
++
++  for (int t = sub * W + wave; t < m; t += BPP * W) {
++    int eid = lane < TOPK ? ids[t * TOPK + lane] : -1;
++    const bool mine = lane < TOPK && (eid / NLOC) == p;
++    const bool routed = __any(mine);
++    const int r = rank * m + t;
++    if (lane < TOPK) {
++      st_remote(reinterpret_cast<int*>(pb + OFF_RI) + r * TOPK + lane, eid);
++      st_remote(reinterpret_cast<float*>(pb + OFF_RW) + r * TOPK + lane, w[t * TOPK + lane]);
++    }
++    if (routed) {
++      const uint4* src = xq + (size_t)t * (H / 16);
++      uint4* dst = reinterpret_cast<uint4*>(pb + OFF_RX + (size_t)r * H);
++      uint4 v0 = src[lane], v1 = src[lane + 64], v2 = src[lane + 128], v3 = src[lane + 192];
++      st_remote(dst + lane, v0);
++      st_remote(dst + lane + 64, v1);
++      st_remote(dst + lane + 128, v2);
++      st_remote(dst + lane + 192, v3);
++      if (lane < SDIM) st_remote(reinterpret_cast<float*>(pb + OFF_RS) + r * SDIM + lane, xs[t * SDIM + lane]);
++    }
++  }
++  dispatch_tail(P, pb, ctrl, e, rank);
++}
++
++
++// ------------------------------------------------------------------- fused routing + quant + dispatch
++// Same wire format as dispatch_kernel, but takes the raw bf16 tokens and router logits: every wave
++// (token t, peer p) recomputes softmax/top-8/renormalise of t (64 lanes x 2 logits; identical result on
++// every wave) and, if t routes to p, the 1x128 fp8 quant of its row (scale = amax/240, q = cvt(x/scale)),
++// streaming the result straight into peer p.  Waves of peer group 0 also write the local topk
++// ids/weights (needed by combine).
++__device__ __forceinline__ void wave_argmax(float& v, int& i) {
++#pragma unroll
++  for (int o = 32; o >= 1; o >>= 1) {
++    float v2 = __shfl_xor(v, o);
++    int i2 = __shfl_xor(i, o);
++    if (v2 > v || (v2 == v && i2 < i)) {
++      v = v2;
++      i = i2;
++    }
++  }
++}
++
++__device__ __forceinline__ uint32_t cvt4_fp8(float a, float b, float c, float d) {
++  int r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
++  r = __builtin_amdgcn_cvt_pk_fp8_f32(c, d, r, true);
++  return (uint32_t)r;
++}
++
++__global__ void __launch_bounds__(NTHR) dispatch_fused_kernel(const uint4* __restrict__ x,
++                                                              const float* __restrict__ logits,
++                                                              int* __restrict__ ids_out,
++                                                              float* __restrict__ w_out, Peers P,
++                                                              int* ctrl, int m, int rank, SortOut so,
++                                                              int scale_t) {
++  const int p = blockIdx.x % NR;
++  const int sub = blockIdx.x / NR;
++  const int lane = threadIdx.x & 63;
++  const int wave = threadIdx.x >> 6;
++  constexpr int W = NTHR / 64;
++  const unsigned e = (unsigned)ctrl[0] + 1u;
++  char* pb = P.base[p];
++  PROF(4);
++
++#if EPX_EARLY_SORT
++  static_assert((MAXT + BPP * W - 1) / (BPP * W) <= 4, "pmask pack");
++  unsigned pms = 0;
++  for (int t = sub * W + wave, it = 0; t < m; t += BPP * W, ++it) {
++    // ---- routing: top-8 of the 128 logits by radix select on order-preserving uint keys (ballots +
++    // popcounts only), then softmax restricted to the 8 (== renormalised top-8 of the full softmax)
++    const float l0 = logits[t * 128 + lane], l1 = logits[t * 128 + 64 + lane];
++    const unsigned u0 = __float_as_uint(l0), u1 = __float_as_uint(l1);
++    const unsigned k0 = (u0 & 0x80000000u) ? ~u0 : (u0 | 0x80000000u);
++    const unsigned k1 = (u1 & 0x80000000u) ? ~u1 : (u1 | 0x80000000u);
++    unsigned thr = 0;
++#pragma unroll
++    for (int bit = 31; bit >= 0; --bit) {
++      const unsigned cand = thr | (1u << bit);
++      const int c = __popcll(__ballot(k0 >= cand)) + __popcll(__ballot(k1 >= cand));
++      if (c >= TOPK) thr = cand;
++    }
++    // thr = key of the 8th largest; take all keys > thr, then the lowest-index ties == thr
++    unsigned long long g0 = __ballot(k0 > thr), g1 = __ballot(k1 > thr);
++    const unsigned long long q0 = __ballot(k0 == thr), q1 = __ballot(k1 == thr);
++    int need = TOPK - __popcll(g0) - __popcll(g1);
++    {
++      unsigned long long e0m = q0, e1m = q1;
++      while (need > 0 && e0m) { g0 |= e0m & (~e0m + 1); e0m &= e0m - 1; --need; }
++      while (need > 0 && e1m) { g1 |= e1m & (~e1m + 1); e1m &= e1m - 1; --need; }
++    }
++    // lane k < 8 takes the k-th selected expert (ascending index)
++    int my_id = 0;
++    {
++      unsigned long long a0 = g0, a1 = g1;
++      const int n0 = __popcll(g0);
++      int k = lane < TOPK ? lane : 0;
++      if (k < n0) {
++        for (int i = 0; i < k; ++i) a0 &= a0 - 1;
++        my_id = __ffsll((long long)a0) - 1;
++      } else {
++        for (int i = 0; i < k - n0; ++i) a1 &= a1 - 1;
++        my_id = 64 + __ffsll((long long)a1) - 1;
++      }
++    }
++    const float my_l = logits[t * 128 + my_id];
++    float lm = my_l;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) lm = fmaxf(lm, __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_l), k)));
++    const float my_e = __expf(my_l - lm);
++    float tsum = 0.f;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) tsum += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_e), k));
++    int pmask = 0;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) pmask |= 1 << (__builtin_amdgcn_readlane(my_id, k) / NLOC);
++    const float my_w = my_e / tsum;
++    const int r = rank * m + t;
++    if (lane < TOPK) {
++      st_remote(reinterpret_cast<int*>(pb + OFF_RI) + r * TOPK + lane, my_id);
++      st_remote(reinterpret_cast<float*>(pb + OFF_RW) + r * TOPK + lane, my_w);
++      if (p == 0) {
++        ids_out[t * TOPK + lane] = my_id;
++        w_out[t * TOPK + lane] = my_w;
++      }
++    }
++    pms |= (unsigned)pmask << (8 * it);
++  }
++  release_sys();
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    unsigned* icnt = reinterpret_cast<unsigned*>(pb + OFF_FL) + 2 * NR + rank;
++    __hip_atomic_fetch_add(icnt, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  }
++  for (int t = sub * W + wave, it = 0; t < m; t += BPP * W, ++it) {
++    const int pmask = (pms >> (8 * it)) & 0xff;
++    const int r = rank * m + t;
++    if (pmask & (1 << p)) {
++      const uint4* src = x + (size_t)t * (H / 8);
++      uint4 xv[8];
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        xv[2 * i] = src[2 * (lane + 64 * i)];
++        xv[2 * i + 1] = src[2 * (lane + 64 * i) + 1];
++      }
++      uint4* dst = reinterpret_cast<uint4*>(pb + OFF_RX + (size_t)r * H);
++      float* sdst = reinterpret_cast<float*>(pb + OFF_RS) + r * SDIM;
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        float f[16];
++        const uint32_t u[8] = {xv[2 * i].x, xv[2 * i].y, xv[2 * i].z, xv[2 * i].w,
++                               xv[2 * i + 1].x, xv[2 * i + 1].y, xv[2 * i + 1].z, xv[2 * i + 1].w};
++        float am = 0.f;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++          f[2 * j] = __uint_as_float(u[j] << 16);
++          f[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
++          am = fmaxf(am, fmaxf(fabsf(f[2 * j]), fabsf(f[2 * j + 1])));
++        }
++        am = fmaxf(am, __shfl_xor(am, 1));
++        am = fmaxf(am, __shfl_xor(am, 2));
++        am = fmaxf(am, __shfl_xor(am, 4));
++        const float sc = am * (1.0f / 240.0f);
++        const float inv = am > 0.f ? 1.0f / sc : 0.f;
++        uint4 q;
++        q.x = cvt4_fp8(f[0] * inv, f[1] * inv, f[2] * inv, f[3] * inv);
++        q.y = cvt4_fp8(f[4] * inv, f[5] * inv, f[6] * inv, f[7] * inv);
++        q.z = cvt4_fp8(f[8] * inv, f[9] * inv, f[10] * inv, f[11] * inv);
++        q.w = cvt4_fp8(f[12] * inv, f[13] * inv, f[14] * inv, f[15] * inv);
++        st_remote(dst + lane + 64 * i, q);
++        if ((lane & 7) == 0) {
++          const int g = 8 * i + (lane >> 3);
++          if (scale_t)  // [SDIM, 8m] (what the ASM fmoe reads after partial_transpose)
++            st_remote(reinterpret_cast<float*>(pb + OFF_RS) + g * (NR * m) + r, sc);
++          else
++            st_remote(sdst + g, sc);
++        }
++      }
++    }
++  }
++#else
++  for (int t = sub * W + wave; t < m; t += BPP * W) {
++    // prefetch the token row early (only consumed if routed); 4 x 32 B per lane
++    const uint4* src = x + (size_t)t * (H / 8);
++    uint4 xv[8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      xv[2 * i] = src[2 * (lane + 64 * i)];
++      xv[2 * i + 1] = src[2 * (lane + 64 * i) + 1];
++    }
++    // ---- routing: top-8 of the 128 logits by radix select on order-preserving uint keys (ballots +
++    // popcounts only), then softmax restricted to the 8 (== renormalised top-8 of the full softmax)
++    const float l0 = logits[t * 128 + lane], l1 = logits[t * 128 + 64 + lane];
++    const unsigned u0 = __float_as_uint(l0), u1 = __float_as_uint(l1);
++    const unsigned k0 = (u0 & 0x80000000u) ? ~u0 : (u0 | 0x80000000u);
++    const unsigned k1 = (u1 & 0x80000000u) ? ~u1 : (u1 | 0x80000000u);
++    unsigned thr = 0;
++#pragma unroll
++    for (int bit = 31; bit >= 0; --bit) {
++      const unsigned cand = thr | (1u << bit);
++      const int c = __popcll(__ballot(k0 >= cand)) + __popcll(__ballot(k1 >= cand));
++      if (c >= TOPK) thr = cand;
++    }
++    // thr = key of the 8th largest; take all keys > thr, then the lowest-index ties == thr
++    unsigned long long g0 = __ballot(k0 > thr), g1 = __ballot(k1 > thr);
++    const unsigned long long q0 = __ballot(k0 == thr), q1 = __ballot(k1 == thr);
++    int need = TOPK - __popcll(g0) - __popcll(g1);
++    {
++      unsigned long long e0m = q0, e1m = q1;
++      while (need > 0 && e0m) { g0 |= e0m & (~e0m + 1); e0m &= e0m - 1; --need; }
++      while (need > 0 && e1m) { g1 |= e1m & (~e1m + 1); e1m &= e1m - 1; --need; }
++    }
++    // lane k < 8 takes the k-th selected expert (ascending index)
++    int my_id = 0;
++    {
++      unsigned long long a0 = g0, a1 = g1;
++      const int n0 = __popcll(g0);
++      int k = lane < TOPK ? lane : 0;
++      if (k < n0) {
++        for (int i = 0; i < k; ++i) a0 &= a0 - 1;
++        my_id = __ffsll((long long)a0) - 1;
++      } else {
++        for (int i = 0; i < k - n0; ++i) a1 &= a1 - 1;
++        my_id = 64 + __ffsll((long long)a1) - 1;
++      }
++    }
++    const float my_l = logits[t * 128 + my_id];
++    float lm = my_l;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) lm = fmaxf(lm, __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_l), k)));
++    const float my_e = __expf(my_l - lm);
++    float tsum = 0.f;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) tsum += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_e), k));
++    int pmask = 0;
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) pmask |= 1 << (__builtin_amdgcn_readlane(my_id, k) / NLOC);
++    const float my_w = my_e / tsum;
++    const int r = rank * m + t;
++    if (lane < TOPK) {
++      st_remote(reinterpret_cast<int*>(pb + OFF_RI) + r * TOPK + lane, my_id);
++      st_remote(reinterpret_cast<float*>(pb + OFF_RW) + r * TOPK + lane, my_w);
++      if (p == 0) {
++        ids_out[t * TOPK + lane] = my_id;
++        w_out[t * TOPK + lane] = my_w;
++      }
++    }
++    if (pmask & (1 << p)) {
++      uint4* dst = reinterpret_cast<uint4*>(pb + OFF_RX + (size_t)r * H);
++      float* sdst = reinterpret_cast<float*>(pb + OFF_RS) + r * SDIM;
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        float f[16];
++        const uint32_t u[8] = {xv[2 * i].x, xv[2 * i].y, xv[2 * i].z, xv[2 * i].w,
++                               xv[2 * i + 1].x, xv[2 * i + 1].y, xv[2 * i + 1].z, xv[2 * i + 1].w};
++        float am = 0.f;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++          f[2 * j] = __uint_as_float(u[j] << 16);
++          f[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
++          am = fmaxf(am, fmaxf(fabsf(f[2 * j]), fabsf(f[2 * j + 1])));
++        }
++        am = fmaxf(am, __shfl_xor(am, 1));
++        am = fmaxf(am, __shfl_xor(am, 2));
++        am = fmaxf(am, __shfl_xor(am, 4));
++        const float sc = am * (1.0f / 240.0f);
++        const float inv = am > 0.f ? 1.0f / sc : 0.f;
++        uint4 q;
++        q.x = cvt4_fp8(f[0] * inv, f[1] * inv, f[2] * inv, f[3] * inv);
++        q.y = cvt4_fp8(f[4] * inv, f[5] * inv, f[6] * inv, f[7] * inv);
++        q.z = cvt4_fp8(f[8] * inv, f[9] * inv, f[10] * inv, f[11] * inv);
++        q.w = cvt4_fp8(f[12] * inv, f[13] * inv, f[14] * inv, f[15] * inv);
++        st_remote(dst + lane + 64 * i, q);
++        if ((lane & 7) == 0) {
++          const int g = 8 * i + (lane >> 3);
++          if (scale_t)  // [SDIM, 8m] (what the ASM fmoe reads after partial_transpose)
++            st_remote(reinterpret_cast<float*>(pb + OFF_RS) + g * (NR * m) + r, sc);
++          else
++            st_remote(sdst + g, sc);
++        }
++      }
++    }
++  }
++#endif
++  dispatch_tail(P, pb, ctrl, e, rank, m, &so);
++}
++
++
++// ------------------------------------------------------------------------- expert sort (aiter ASM fmoe)
++// Builds the moe_sorting (opus, local-expert-mask, MOCK id) output for the rows received this call:
++// per local expert le in order, entries (row | slot << 24) in ascending row order, padded to BM with
++// (rows | TOPK << 24) / weight 0; sorted_eids[blk] = le; num_valid = {padded total, rows}.
++// One block of 1024 threads, thread = row (rows = 8m <= 1024).
++__global__ void __launch_bounds__(1024) sort_kernel(const int* rid, const float* rw, int rows, int rank,
++                                                    SortOut so) {
++  sort_rows<1024>(rid, rw, rows, rank, so);
++}
++
++// ------------------------------------------------------------------------------------------- combine
++__device__ __forceinline__ void acc8(float* a, uint4 v) {
++  const uint32_t u[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    a[2 * i] += __uint_as_float(u[i] << 16);
++    a[2 * i + 1] += __uint_as_float(u[i] & 0xffff0000u);
++  }
++}
++
++__device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
++  __hip_bfloat16 a = __float2bfloat16(lo), b = __float2bfloat16(hi);
++  return (uint32_t)(*reinterpret_cast<uint16_t*>(&a)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&b)) << 16);
++}
++
++__global__ void __launch_bounds__(NTHR) combine_kernel(uint4* y, const int* __restrict__ myids,
++                                                       uint4* __restrict__ out, Peers P, int* ctrl,
++                                                       int m, int rank, int zero_y) {
++  const int lane = threadIdx.x & 63;
++  const int wave = threadIdx.x >> 6;
++  constexpr int W = NTHR / 64;
++  const unsigned e = (unsigned)ctrl[1];
++  char* mb = P.base[rank];
++  PROF(0);
++  // ---- phase 1: push my expert partials (rows q*m + t of y, q = token owner) to the owner
++  if (zero_y != 2) {  // zero_y == 2: partials were pushed by an external producer (GEMM2 epilogue)
++    const int q = blockIdx.x % NR;
++    const int sub = blockIdx.x / NR;
++    char* qb = P.base[q];
++    const int* rids = reinterpret_cast<const int*>(mb + OFF_RI);
++    for (int t = sub * W + wave; t < m; t += CBPP * W) {
++      const int r = q * m + t;
++      int eid = lane < TOPK ? rids[r * TOPK + lane] : -1;
++      const bool routed = __any(lane < TOPK && (eid / NLOC) == rank);
++      if (routed) {
++        uint4* src = y + (size_t)r * (H / 8);
++        uint4* dst = reinterpret_cast<uint4*>(qb + OFF_CS + ((size_t)rank * MAXT + t) * H * 2);
++        uint4 v[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) v[i] = src[lane + 64 * i];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) st_remote(dst + lane + 64 * i, v[i]);
++        if (zero_y) {
++#pragma unroll
++          for (int i = 0; i < 8; ++i) src[lane + 64 * i] = make_uint4(0, 0, 0, 0);
++        }
++      }
++    }
++    release_sys();
++    __syncthreads();
++    if (threadIdx.x == 0) {
++      release_leader();
++      unsigned* cnt = reinterpret_cast<unsigned*>(qb + OFF_FL) + NR + rank;
++      __hip_atomic_fetch_add(cnt, CTOT / CBPP, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++    PROF(1);
++  }
++  // ---- phase 2: wait for every expert rank, sum the <=8 partials of my tokens
++  if (threadIdx.x < NR) {
++    unsigned* mycnt = reinterpret_cast<unsigned*>(mb + OFF_FL) + NR + threadIdx.x;
++    wait_ge(mycnt, e * CTOT);
++    acquire_sys();
++  }
++  __syncthreads();
++  PROF(2);
++  // items: (token, 512-col chunk) -> 8 chunks per token, one wave per item, lane = 8 cols
++  const int nitems = m * 8;
++  const uint4* cs = reinterpret_cast<const uint4*>(mb + OFF_CS);
++  for (int it = blockIdx.x * W + wave; it < nitems; it += gridDim.x * W) {
++    const int t = it >> 3;
++    const int c = (it & 7) * 64 + lane;  // uint4 index within row
++    int mask = 0;
++#pragma unroll
++    for (int j = 0; j < TOPK; ++j) mask |= 1 << (myids[t * TOPK + j] / NLOC);
++    float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++    uint4 v[NR];
++#pragma unroll
++    for (int q = 0; q < NR; ++q)
++      if (mask & (1 << q)) v[q] = cs[((size_t)q * MAXT + t) * (H / 8) + c];
++#pragma unroll
++    for (int q = 0; q < NR; ++q)
++      if (mask & (1 << q)) acc8(a, v[q]);
++    uint4 o;
++    o.x = pack_bf16(a[0], a[1]);
++    o.y = pack_bf16(a[2], a[3]);
++    o.z = pack_bf16(a[4], a[5]);
++    o.w = pack_bf16(a[6], a[7]);
++    out[(size_t)t * (H / 8) + c] = o;
++  }
++#if EPX_PROF
++  __syncthreads();
++#endif
++  PROF(3);
++  if (blockIdx.x == 0 && threadIdx.x == 0) ctrl[0] = (int)e;
++}
++
++
++// ------------------------------------------------------------ token-major fused dispatch (no sort)
++// Routing (radix-select top-8 + softmax of the 8) of a token is a wave function: returns this lane's
++// (lane < 8) expert id / renormalised weight, and the (wave-uniform) mask of destination ranks.
++__device__ __forceinline__ void wave_route(const float* __restrict__ lg, int lane, int& my_id, float& my_w,
++                                           int& pmask) {
++  const float l0 = lg[lane], l1 = lg[64 + lane];
++  const unsigned u0 = __float_as_uint(l0), u1 = __float_as_uint(l1);
++  const unsigned k0 = (u0 & 0x80000000u) ? ~u0 : (u0 | 0x80000000u);
++  const unsigned k1 = (u1 & 0x80000000u) ? ~u1 : (u1 | 0x80000000u);
++  unsigned thr = 0;
++#pragma unroll
++  for (int bit = 31; bit >= 0; --bit) {
++    const unsigned cand = thr | (1u << bit);
++    const int c = __popcll(__ballot(k0 >= cand)) + __popcll(__ballot(k1 >= cand));
++    if (c >= TOPK) thr = cand;
++  }
++  unsigned long long g0 = __ballot(k0 > thr), g1 = __ballot(k1 > thr);
++  const unsigned long long q0 = __ballot(k0 == thr), q1 = __ballot(k1 == thr);
++  int need = TOPK - __popcll(g0) - __popcll(g1);
++  {
++    unsigned long long e0m = q0, e1m = q1;
++    while (need > 0 && e0m) { g0 |= e0m & (~e0m + 1); e0m &= e0m - 1; --need; }
++    while (need > 0 && e1m) { g1 |= e1m & (~e1m + 1); e1m &= e1m - 1; --need; }
++  }
++  my_id = 0;
++  {
++    unsigned long long a0 = g0, a1 = g1;
++    const int n0 = __popcll(g0);
++    int k = lane & 7;
++    if (k < n0) {
++      for (int i = 0; i < k; ++i) a0 &= a0 - 1;
++      my_id = __ffsll((long long)a0) - 1;
++    } else {
++      for (int i = 0; i < k - n0; ++i) a1 &= a1 - 1;
++      my_id = 64 + __ffsll((long long)a1) - 1;
++    }
++  }
++  // my logit = l0/l1 of lane my_id (bpermute instead of a second global load)
++  const float la = __shfl(l0, my_id & 63), lb = __shfl(l1, my_id & 63);
++  const float my_l = my_id < 64 ? la : lb;
++  float lm = my_l;
++#pragma unroll
++  for (int k = 0; k < TOPK; ++k) lm = fmaxf(lm, __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_l), k)));
++  const float my_e = __expf(my_l - lm);
++  float tsum = 0.f;
++#pragma unroll
++  for (int k = 0; k < TOPK; ++k) tsum += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(my_e), k));
++  pmask = 0;
++#pragma unroll
++  for (int k = 0; k < TOPK; ++k) pmask |= 1 << (__builtin_amdgcn_readlane(my_id, k) / NLOC);
++  my_w = my_e / tsum;
++}
++
++// One block (4 waves) per (token, H/(4*CPW) part): each wave loads CPW bf16 columns of the token once,
++// routes the token, quantises its columns (1x128 groups) once and pushes them to every routed rank.
++// Wire format identical to dispatch_fused_kernel (rows src*m + t, scales [row][32], ids/w to all ranks).
++template <int CPW>
++__global__ void __launch_bounds__(NTHR) dispatch_tm_kernel(const uint4* __restrict__ x,
++                                                           const float* __restrict__ logits,
++                                                           int* __restrict__ ids_out, float* __restrict__ w_out,
++                                                           Peers P, int* ctrl, int m, int rank, unsigned inc) {
++  constexpr int W = NTHR / 64;
++  constexpr int S = H / (CPW * W);  // blocks per token
++  constexpr int CPL = CPW / 64;     // columns per lane (16 or 8)
++  constexpr int NU = CPL / 8;       // 16 B loads per lane
++  constexpr int GL = 128 / CPL;     // lanes per 1x128 group
++  const int lane = threadIdx.x & 63, wave = threadIdx.x >> 6;
++  const int t = blockIdx.x / S, part = blockIdx.x % S;
++  const unsigned e = (unsigned)ctrl[0] + 1u;
++  const int col0 = (part * W + wave) * CPW + lane * CPL;
++  uint4 xv[NU];
++#pragma unroll
++  for (int i = 0; i < NU; ++i) xv[i] = x[((size_t)t * H + col0) / 8 + i];
++  int my_id, pmask;
++  float my_w;
++  wave_route(logits + (size_t)t * 128, lane, my_id, my_w, pmask);
++  const int r = rank * m + t;
++  if (part == 0 && wave == 0) {
++    // ids / weights of this token to every rank: lane -> (rank lane>>3, slot lane&7)
++    char* qb = P.base[lane >> 3];
++    st_remote(reinterpret_cast<int*>(qb + OFF_RI) + r * TOPK + (lane & 7), my_id);
++    st_remote(reinterpret_cast<float*>(qb + OFF_RW) + r * TOPK + (lane & 7), my_w);
++    if (lane < TOPK) {
++      ids_out[t * TOPK + lane] = my_id;
++      w_out[t * TOPK + lane] = my_w;
++    }
++  }
++  float f[CPL];
++  float am = 0.f;
++#pragma unroll
++  for (int i = 0; i < NU; ++i) {
++    const uint32_t u[4] = {xv[i].x, xv[i].y, xv[i].z, xv[i].w};
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      f[8 * i + 2 * j] = __uint_as_float(u[j] << 16);
++      f[8 * i + 2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
++    }
++  }
++#pragma unroll
++  for (int j = 0; j < CPL; ++j) am = fmaxf(am, fabsf(f[j]));
++#pragma unroll
++  for (int o = 1; o < GL; o <<= 1) am = fmaxf(am, __shfl_xor(am, o));
++  const float sc = am * (1.0f / 240.0f);
++  const float inv = am > 0.f ? 1.0f / sc : 0.f;
++  uint32_t q[CPL / 4];
++#pragma unroll
++  for (int j = 0; j < CPL / 4; ++j) q[j] = cvt4_fp8(f[4 * j] * inv, f[4 * j + 1] * inv, f[4 * j + 2] * inv, f[4 * j + 3] * inv);
++  const bool slead = (lane % GL) == 0;
++#pragma unroll
++  for (int p = 0; p < NR; ++p) {
++    if (!((pmask >> p) & 1)) continue;
++    char* pb = P.base[p];
++    char* dst = pb + OFF_RX + (size_t)r * H + col0;
++    if constexpr (CPL == 16) st_remote(reinterpret_cast<uint4*>(dst), make_uint4(q[0], q[1], q[2], q[3]));
++    else st_remote(reinterpret_cast<uint2*>(dst), make_uint2(q[0], q[1]));
++    if (slead) st_remote(reinterpret_cast<float*>(pb + OFF_RS) + r * SDIM + col0 / 128, sc);
++  }
++  release_sys();
++  __syncthreads();
++  if (threadIdx.x < NR) {
++    unsigned* cnt = reinterpret_cast<unsigned*>(P.base[threadIdx.x] + OFF_FL) + rank;
++    __hip_atomic_fetch_add(cnt, inc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  }
++  if (blockIdx.x == 0) {
++    if (threadIdx.x < NR) {
++      unsigned* mycnt = reinterpret_cast<unsigned*>(P.base[rank] + OFF_FL) + threadIdx.x;
++      wait_ge(mycnt, e * DTOT);
++      acquire_sys();
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) ctrl[1] = (int)e;
++  }
++}
++
++// ------------------------------------------------- slot combine (GEMM2-tile push + separate reduce)
++// Owner-side staging CS row = t*TOPK + j holds the (routing-weighted) expert output of my token t for its
++// j-th expert, written by whichever rank owns that expert (every slot is written every call, no zeroing).
++// Producer side (a GEMM2 tile epilogue or combine_slots_push_kernel): store bf16 values with st_remote to
++//   P.base[src] + OFF_CS + ((size_t)(t*TOPK + j) * H + col) * 2       (recv row = src*m + t)
++// then, once per WG after its last store: release_sys(); __syncthreads(); threads < NR add CTOT/ngrid to
++//   counter NR + rank on every peer (combine_signal below).  combine_reduce_kernel waits e*CTOT per src.
++__device__ __forceinline__ void combine_signal(const Peers& P, int rank, unsigned inc) {
++  release_sys();
++  __syncthreads();
++  if (threadIdx.x < NR) {
++    unsigned* cnt = reinterpret_cast<unsigned*>(P.base[threadIdx.x] + OFF_FL) + NR + rank;
++    __hip_atomic_fetch_add(cnt, inc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  }
++}
++
++// stand-alone producer (microbench / non-fused GEMM): slot (t, j) <- bf16(w[r][j] * y[r]) for every
++// received row r = q*m + t and local expert slot j.
++__global__ void __launch_bounds__(NTHR) combine_slots_push_kernel(const uint4* __restrict__ y, Peers P, int* ctrl,
++                                                                  int m, int rank, unsigned inc) {
++  const int lane = threadIdx.x & 63, wave = threadIdx.x >> 6;
++  constexpr int W = NTHR / 64;
++  char* mb = P.base[rank];
++  const int q = blockIdx.x % NR, sub = blockIdx.x / NR, nsub = gridDim.x / NR;
++  char* qb = P.base[q];
++  const int* rids = reinterpret_cast<const int*>(mb + OFF_RI);
++  const float* rw = reinterpret_cast<const float*>(mb + OFF_RW);
++  for (int t = sub * W + wave; t < m; t += nsub * W) {
++    const int r = q * m + t;
++    const int eid = rids[r * TOPK + (lane & 7)];
++    const float wj = rw[r * TOPK + (lane & 7)];
++    const unsigned long long loc = __ballot(lane < TOPK && (eid / NLOC) == rank);
++    if (!loc) continue;
++    const uint4* src = y + (size_t)r * (H / 8);
++    uint4 v[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) v[i] = src[lane + 64 * i];
++#pragma unroll
++    for (int j = 0; j < TOPK; ++j) {
++      if (!((loc >> j) & 1)) continue;
++      const float ww = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(wj), j));
++      uint4* dst = reinterpret_cast<uint4*>(qb + OFF_CS + ((size_t)(t * TOPK + j) * H) * 2);
++#pragma unroll
++      for (int i = 0; i < 8; ++i) {
++        float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++        acc8(a, v[i]);
++        uint4 o;
++        o.x = pack_bf16(a[0] * ww, a[1] * ww);
++        o.y = pack_bf16(a[2] * ww, a[3] * ww);
++        o.z = pack_bf16(a[4] * ww, a[5] * ww);
++        o.w = pack_bf16(a[6] * ww, a[7] * ww);
++        st_remote(dst + lane + 64 * i, o);
++      }
++    }
++  }
++  combine_signal(P, rank, inc);
++}
++
++// consumer: wait every rank's producers, out[t] = sum_j slot(t, j) (fp32), publish the dispatch epoch.
++__global__ void __launch_bounds__(NTHR) combine_reduce_kernel(uint4* __restrict__ out, Peers P, int* ctrl, int m,
++                                                              int rank) {
++  const int lane = threadIdx.x & 63, wave = threadIdx.x >> 6;
++  constexpr int W = NTHR / 64;
++  const unsigned e = (unsigned)ctrl[1];
++  char* mb = P.base[rank];
++  if (threadIdx.x < NR) {
++    unsigned* mycnt = reinterpret_cast<unsigned*>(mb + OFF_FL) + NR + threadIdx.x;
++    wait_ge(mycnt, e * CTOT);
++    acquire_sys();
++  }
++  __syncthreads();
++  const uint4* cs = reinterpret_cast<const uint4*>(mb + OFF_CS);
++  const int nitems = m * 8;  // (token, 512-col chunk)
++  for (int it = blockIdx.x * W + wave; it < nitems; it += gridDim.x * W) {
++    const int t = it >> 3;
++    const int c = (it & 7) * 64 + lane;
++    uint4 v[TOPK];
++#pragma unroll
++    for (int j = 0; j < TOPK; ++j) v[j] = cs[(size_t)(t * TOPK + j) * (H / 8) + c];
++    float a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++#pragma unroll
++    for (int j = 0; j < TOPK; ++j) acc8(a, v[j]);
++    uint4 o;
++    o.x = pack_bf16(a[0], a[1]);
++    o.y = pack_bf16(a[2], a[3]);
++    o.z = pack_bf16(a[4], a[5]);
++    o.w = pack_bf16(a[6], a[7]);
++    out[(size_t)t * (H / 8) + c] = o;
++  }
++  if (blockIdx.x == 0 && threadIdx.x == 0) ctrl[0] = (int)e;
++}
++
++
++
++// ------------------------------------------------------------------ int8 combine (half the XGMI bytes)
++// Same protocol as combine_kernel, but each pushed partial row is sent as int8 with one f32 scale per
++// 128 columns (scale = amax/127, q = rint(v/scale)): 4 KB + 128 B per row instead of 8 KB.  Relative
++// rounding error per element <= 0.4% of its group's amax (bf16 partials: 0.4% of the element itself).
++// Staging on the owner, inside the CS region: Q [NR*MAXT][H] int8 at OFF_CS, S [NR*MAXT][SDIM] f32 after it.
++constexpr size_t CQ_S = (size_t)ROWS * H;   // byte offset of the scales within CS
++// 16 bf16 columns (two uint4) -> 16 int8 (uint4) with a 1x128 group scale over 8 lanes
++__device__ __forceinline__ uint4 q8_16(uint4 a, uint4 b, float& sc) {
++  float f[16];
++  const uint32_t u[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
++  float am = 0.f;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++    f[2 * j] = __uint_as_float(u[j] << 16);
++    f[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u);
++    am = fmaxf(am, fmaxf(fabsf(f[2 * j]), fabsf(f[2 * j + 1])));
++  }
++  am = fmaxf(am, __shfl_xor(am, 1));
++  am = fmaxf(am, __shfl_xor(am, 2));
++  am = fmaxf(am, __shfl_xor(am, 4));
++  sc = am * (1.0f / 127.0f);
++  const float inv = am > 0.f ? 127.0f / am : 0.f;
++  uint32_t w[4];
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    uint32_t r = 0;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) r |= ((uint32_t)(int)rintf(f[4 * i + k] * inv) & 0xffu) << (8 * k);
++    w[i] = r;
++  }
++  return make_uint4(w[0], w[1], w[2], w[3]);
++}
++__device__ __forceinline__ void acc_q8(float* a, uint4 v, float s) {
++  const uint32_t u[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++#pragma unroll
++    for (int k = 0; k < 4; ++k) a[4 * i + k] += (float)(int8_t)((u[i] >> (8 * k)) & 0xffu) * s;
++  }
++}
++
++__global__ void __launch_bounds__(NTHR) combine_q8_kernel(uint4* y, const int* __restrict__ myids,
++                                                          uint4* __restrict__ out, Peers P, int* ctrl,
++                                                          int m, int rank, int zero_y) {
++  const int lane = threadIdx.x & 63;
++  const int wave = threadIdx.x >> 6;
++  constexpr int W = NTHR / 64;
++  const unsigned e = (unsigned)ctrl[1];
++  char* mb = P.base[rank];
++  PROF(0);
++  if (zero_y != 2) {  // zero_y == 2: partials were pushed by an external producer (GEMM2 epilogue)
++    const int q = blockIdx.x % NR;
++    const int sub = blockIdx.x / NR;
++    const int nsub = gridDim.x / NR;
++    char* qb = P.base[q];
++    const int* rids = reinterpret_cast<const int*>(mb + OFF_RI);
++    for (int t = sub * W + wave; t < m; t += nsub * W) {
++      const int r = q * m + t;
++      int eid = lane < TOPK ? rids[r * TOPK + lane] : -1;
++      const unsigned long long lm = __ballot(lane < TOPK && (eid / NLOC) == rank);
++      const bool routed = lm != 0ull;
++      if (routed) {
++        uint4* src = y + (size_t)r * (H / 8);
++        const size_t slot = (size_t)rank * MAXT + t;
++        uint4* dq = reinterpret_cast<uint4*>(qb + OFF_CS + slot * H);
++        float* ds = reinterpret_cast<float*>(qb + OFF_CS + CQ_S) + slot * SDIM;
++        uint4 v[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          v[2 * i] = src[2 * (lane + 64 * i)];
++          v[2 * i + 1] = src[2 * (lane + 64 * i) + 1];
++        }
++        if (zero_y == 3) {  // slot y (fw FW_SLOT): row j*ROWS + r holds the token's j-th local expert's output
++          const int nl = __popcll(lm);
++          if (nl > 1) {
++            // per half row (4 uint4 per lane): slots 1..3 loaded together (one round trip), slots >= 4 serially
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++              float f[4][8];
++#pragma unroll
++              for (int i = 0; i < 4; ++i) {
++                const uint4 x = v[4 * h + i];
++                const uint32_t u[4] = {x.x, x.y, x.z, x.w};
++#pragma unroll
++                for (int k = 0; k < 4; ++k) { f[i][2 * k] = __uint_as_float(u[k] << 16); f[i][2 * k + 1] = __uint_as_float(u[k] & 0xffff0000u); }
++              }
++              uint4 w[3][4];
++#pragma unroll
++              for (int j = 1; j < 4; ++j)
++                if (j < nl) {
++                  const uint4* sj = src + (size_t)j * ROWS * (H / 8);
++#pragma unroll
++                  for (int i = 0; i < 2; ++i) { w[j - 1][2 * i] = sj[2 * (lane + 64 * (2 * h + i))]; w[j - 1][2 * i + 1] = sj[2 * (lane + 64 * (2 * h + i)) + 1]; }
++                }
++              auto addw = [&](const uint4* ww) __attribute__((always_inline)) {
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                  const uint32_t u[4] = {ww[i].x, ww[i].y, ww[i].z, ww[i].w};
++#pragma unroll
++                  for (int k = 0; k < 4; ++k) { f[i][2 * k] += __uint_as_float(u[k] << 16); f[i][2 * k + 1] += __uint_as_float(u[k] & 0xffff0000u); }
++                }
++              };
++#pragma unroll
++              for (int j = 1; j < 4; ++j)
++                if (j < nl) addw(w[j - 1]);
++              for (int j = 4; j < nl; ++j) {
++                const uint4* sj = src + (size_t)j * ROWS * (H / 8);
++                uint4 x[4];
++#pragma unroll
++                for (int i = 0; i < 2; ++i) { x[2 * i] = sj[2 * (lane + 64 * (2 * h + i))]; x[2 * i + 1] = sj[2 * (lane + 64 * (2 * h + i)) + 1]; }
++                addw(x);
++              }
++#pragma unroll
++              for (int i = 0; i < 4; ++i)
++                v[4 * h + i] = make_uint4(pack_bf16(f[i][0], f[i][1]), pack_bf16(f[i][2], f[i][3]), pack_bf16(f[i][4], f[i][5]), pack_bf16(f[i][6], f[i][7]));
++            }
++          }
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          float sc;
++          const uint4 qv = q8_16(v[2 * i], v[2 * i + 1], sc);
++          st_remote(dq + lane + 64 * i, qv);
++          if ((lane & 7) == 0) st_remote(ds + 8 * i + (lane >> 3), sc);
++        }
++        if (zero_y == 1) {
++#pragma unroll
++          for (int i = 0; i < 8; ++i) src[lane + 64 * i] = make_uint4(0, 0, 0, 0);
++        }
++      }
++    }
++    release_sys();
++    __syncthreads();
++    if (threadIdx.x == 0) {
++      unsigned* cnt = reinterpret_cast<unsigned*>(qb + OFF_FL) + NR + rank;
++      __hip_atomic_fetch_add(cnt, CTOT / (unsigned)nsub, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++    PROF(1);
++  }
++  if (threadIdx.x < NR) {
++    unsigned* mycnt = reinterpret_cast<unsigned*>(mb + OFF_FL) + NR + threadIdx.x;
++    wait_ge(mycnt, e * CTOT);
++    acquire_sys();
++  }
++  __syncthreads();
++  PROF(2);
++  // items: (token, 1024-col chunk); lane = 16 cols (one uint4 of int8), 8 lanes per scale group
++  const int nitems = m * 4;
++  const uint4* cq = reinterpret_cast<const uint4*>(mb + OFF_CS);
++  const float* cs = reinterpret_cast<const float*>(mb + OFF_CS + CQ_S);
++  for (int it = blockIdx.x * W + wave; it < nitems; it += gridDim.x * W) {
++    const int t = it >> 2;
++    const int c = (it & 3) * 64 + lane;  // uint4 (16-col) index within the row
++    int mask = 0;
++#pragma unroll
++    for (int j = 0; j < TOPK; ++j) mask |= 1 << (myids[t * TOPK + j] / NLOC);
++    uint4 v[NR];
++    float s[NR];
++#pragma unroll
++    for (int q = 0; q < NR; ++q)
++      if (mask & (1 << q)) {
++        v[q] = cq[((size_t)q * MAXT + t) * (H / 16) + c];
++        s[q] = cs[((size_t)q * MAXT + t) * SDIM + (c >> 3)];
++      }
++    float a[16];
++#pragma unroll
++    for (int i = 0; i < 16; ++i) a[i] = 0.f;
++#pragma unroll
++    for (int q = 0; q < NR; ++q)
++      if (mask & (1 << q)) acc_q8(a, v[q], s[q]);
++    uint4 o0, o1;
++    o0.x = pack_bf16(a[0], a[1]);
++    o0.y = pack_bf16(a[2], a[3]);
++    o0.z = pack_bf16(a[4], a[5]);
++    o0.w = pack_bf16(a[6], a[7]);
++    o1.x = pack_bf16(a[8], a[9]);
++    o1.y = pack_bf16(a[10], a[11]);
++    o1.z = pack_bf16(a[12], a[13]);
++    o1.w = pack_bf16(a[14], a[15]);
++    out[(size_t)t * (H / 8) + 2 * c] = o0;
++    out[(size_t)t * (H / 8) + 2 * c + 1] = o1;
++  }
++#if EPX_PROF
++  __syncthreads();
++#endif
++  PROF(3);
++  if (blockIdx.x == 0 && threadIdx.x == 0) ctrl[0] = (int)e;
++}
++
++
++// external-producer test (what a GEMM2 epilogue does with epx_device.h): wave per routed recv row,
++// lane = 8 cols x 8 passes; then the combine runs with zero_y == 2 (wait + sum only).
++static_assert(epxd::CQ_S == CQ_S && epxd::CTOT == CTOT && epxd::MAXT == MAXT, "epx_device.h layout");
++__global__ void __launch_bounds__(NTHR) ext_push_test_kernel(const uint4* __restrict__ y, Peers P, int m, int rank,
++                                                             unsigned inc, int q8) {
++  const int lane = threadIdx.x & 63, wave = threadIdx.x >> 6;
++  constexpr int W = NTHR / 64;
++  const int* rids = reinterpret_cast<const int*>(P.base[rank] + OFF_RI);
++  for (int r = blockIdx.x * W + wave; r < NR * m; r += gridDim.x * W) {
++    const int q = r / m, t = r - q * m;
++    const int eid = rids[r * TOPK + (lane & 7)];
++    if (!__any(lane < TOPK && (eid / NLOC) == rank)) continue;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      const int col = (i * 64 + lane) * 8;
++      const uint4 v = y[((size_t)r * H + col) / 8];
++      float f[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++      acc8(f, v);
++      if (q8) epxd::push_q8_8(P.base[q], (long long)OFF_CS, rank * MAXT + t, col, f);
++      else epxd::push_bf16_8(P.base[q], (long long)OFF_CS, rank * MAXT + t, col, f);
++    }
++  }
++  epxd::push_signal(P.base, (long long)OFF_FL, rank, inc);
++}
++
++// raw P2P read (pull) bandwidth probe: blocks [p*bpp, (p+1)*bpp) read `bytes` from peer p's CS region
++__global__ void bw_pull_kernel(Peers P, int rank, int bpp, int bytes, int self, uint4* sink) {
++  const int p = blockIdx.x / bpp, sub = blockIdx.x % bpp;
++  if (p == rank && !self) return;
++  const uint4* src = reinterpret_cast<const uint4*>(P.base[p] + OFF_CS + (size_t)rank * (bytes > (ROWS * H * 2 / NR) ? 0 : bytes));
++  const int n = bytes / 16;
++  uint4 acc = make_uint4(0, 0, 0, 0);
++  const int stride = bpp * blockDim.x;
++  int i = sub * blockDim.x + threadIdx.x;
++  for (; i + 3 * stride < n; i += 4 * stride) {
++    uint4 a = src[i], b = src[i + stride], c = src[i + 2 * stride], d = src[i + 3 * stride];
++    acc.x ^= a.x ^ b.x ^ c.x ^ d.x; acc.y ^= a.y ^ b.y ^ c.y ^ d.y;
++    acc.z ^= a.z ^ b.z ^ c.z ^ d.z; acc.w ^= a.w ^ b.w ^ c.w ^ d.w;
++  }
++  for (; i < n; i += stride) { uint4 a = src[i]; acc.x ^= a.x; acc.y ^= a.y; acc.z ^= a.z; acc.w ^= a.w; }
++  if (acc.x == 0x12345678u) sink[blockIdx.x * blockDim.x + threadIdx.x] = acc;
++}
++
++// raw P2P write bandwidth probe: blocks [p*bpp, (p+1)*bpp) write `bytes` into peer p's CS region
++__global__ void bw_kernel(Peers P, int rank, int bpp, int bytes, int self) {
++  const int p = blockIdx.x / bpp, sub = blockIdx.x % bpp;
++  if (p == rank && !self) return;
++  uint4* dst = reinterpret_cast<uint4*>(P.base[p] + OFF_CS + (size_t)rank * (bytes > (ROWS * H * 2 / NR) ? 0 : bytes));
++  const int n = bytes / 16;
++  uint4 v = make_uint4(rank, sub, threadIdx.x, 7);
++  for (int i = sub * blockDim.x + threadIdx.x; i < n; i += bpp * blockDim.x) st_remote(dst + i, v);
++}
++}  // namespace epx
++
++static void check_launch(const char* what) {
++  hipError_t e = hipGetLastError();
++  if (e != hipSuccess) {
++    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
++    (void)hipStreamIsCapturing(at::hip::getCurrentHIPStream(), &st);
++    TORCH_CHECK(false, "ep_exchange ", what, " launch failed: ", hipGetErrorString(e), " (capture status ", (int)st, ")");
++  }
++}
++
++static epx::Peers make_peers(const torch::Tensor& peers) {
++  TORCH_CHECK(peers.device().is_cpu() && peers.dtype() == torch::kInt64 && peers.numel() == epx::NR);
++  epx::Peers P;
++  auto a = peers.accessor<int64_t, 1>();
++  for (int i = 0; i < epx::NR; ++i) P.base[i] = reinterpret_cast<char*>(a[i]);
++  return P;
++}
++
++void dispatch(torch::Tensor xq, torch::Tensor xs, torch::Tensor ids, torch::Tensor w,
++              torch::Tensor peers, torch::Tensor ctrl, int64_t m, int64_t rank) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  hipLaunchKernelGGL(epx::dispatch_kernel, dim3(epx::NR * epx::BPP), dim3(epx::NTHR), 0, stream,
++                     reinterpret_cast<const uint4*>(xq.data_ptr()), xs.data_ptr<float>(),
++                     ids.data_ptr<int>(), w.data_ptr<float>(), P, ctrl.data_ptr<int>(), (int)m,
++                     (int)rank);
++  check_launch("dispatch_kernel");
++}
++
++void combine(torch::Tensor y, torch::Tensor myids, torch::Tensor out, torch::Tensor peers,
++             torch::Tensor ctrl, int64_t m, int64_t rank, int64_t zero_y, int64_t q8) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  if (q8)
++    hipLaunchKernelGGL(epx::combine_q8_kernel, dim3(epx::NR * (int)q8), dim3(epx::NTHR), 0, stream,
++                       reinterpret_cast<uint4*>(y.data_ptr()), myids.data_ptr<int>(),
++                       reinterpret_cast<uint4*>(out.data_ptr()), P, ctrl.data_ptr<int>(), (int)m,
++                       (int)rank, (int)zero_y);
++  else
++    hipLaunchKernelGGL(epx::combine_kernel, dim3(epx::NR * epx::CBPP), dim3(epx::NTHR), 0, stream,
++                       reinterpret_cast<uint4*>(y.data_ptr()), myids.data_ptr<int>(),
++                       reinterpret_cast<uint4*>(out.data_ptr()), P, ctrl.data_ptr<int>(), (int)m,
++                       (int)rank, (int)zero_y);
++  check_launch("combine_kernel");
++}
++
++void bw(torch::Tensor peers, int64_t rank, int64_t bpp, int64_t bytes, int64_t self) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  hipLaunchKernelGGL(epx::bw_kernel, dim3(epx::NR * bpp), dim3(256), 0, stream, P, (int)rank, (int)bpp, (int)bytes, (int)self);
++  check_launch("bw_kernel");
++}
++
++void dispatch_fused(torch::Tensor x, torch::Tensor logits, torch::Tensor ids_out, torch::Tensor w_out,
++                    torch::Tensor peers, torch::Tensor ctrl, int64_t m, int64_t rank,
++                    c10::optional<torch::Tensor> sorted_ids, c10::optional<torch::Tensor> sorted_w,
++                    c10::optional<torch::Tensor> sorted_eids, c10::optional<torch::Tensor> num_valid,
++                    int64_t pad_empty, int64_t scale_t) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  epx::SortOut so{nullptr, nullptr, nullptr, nullptr, (int)pad_empty};
++  if (sorted_ids.has_value()) {
++    so.sorted_ids = sorted_ids->data_ptr<int>();
++    so.sorted_w = sorted_w->data_ptr<float>();
++    so.sorted_eids = sorted_eids->data_ptr<int>();
++    so.num_valid = num_valid->data_ptr<int>();
++  }
++  hipLaunchKernelGGL(epx::dispatch_fused_kernel, dim3(epx::NR * epx::BPP), dim3(epx::NTHR), 0, stream,
++                     reinterpret_cast<const uint4*>(x.data_ptr()), logits.data_ptr<float>(),
++                     ids_out.data_ptr<int>(), w_out.data_ptr<float>(), P, ctrl.data_ptr<int>(), (int)m,
++                     (int)rank, so, (int)scale_t);
++  check_launch("dispatch_fused_kernel");
++}
++
++void sort(torch::Tensor rid, torch::Tensor rw, int64_t rows, int64_t rank, torch::Tensor sorted_ids,
++          torch::Tensor sorted_w, torch::Tensor sorted_eids, torch::Tensor num_valid, int64_t pad_empty) {
++  auto stream = at::hip::getCurrentHIPStream();
++  epx::SortOut so{sorted_ids.data_ptr<int>(), sorted_w.data_ptr<float>(), sorted_eids.data_ptr<int>(),
++                  num_valid.data_ptr<int>(), (int)pad_empty};
++  hipLaunchKernelGGL(epx::sort_kernel, dim3(1), dim3(1024), 0, stream, rid.data_ptr<int>(), rw.data_ptr<float>(),
++                     (int)rows, (int)rank, so);
++  check_launch("sort_kernel");
++}
++
++
++void dispatch_tm(torch::Tensor x, torch::Tensor logits, torch::Tensor ids_out, torch::Tensor w_out,
++                 torch::Tensor peers, torch::Tensor ctrl, int64_t m, int64_t rank, int64_t cpw) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  const int s = epx::H / ((int)cpw * (epx::NTHR / 64));
++  const int nblk = (int)m * s;
++  TORCH_CHECK(epx::DTOT % nblk == 0, "dispatch_tm: grid must divide DTOT");
++  const unsigned inc = epx::DTOT / nblk;
++  if (cpw == 1024)
++    hipLaunchKernelGGL(epx::dispatch_tm_kernel<1024>, dim3(nblk), dim3(epx::NTHR), 0, stream,
++                       reinterpret_cast<const uint4*>(x.data_ptr()), logits.data_ptr<float>(), ids_out.data_ptr<int>(),
++                       w_out.data_ptr<float>(), P, ctrl.data_ptr<int>(), (int)m, (int)rank, inc);
++  else
++    hipLaunchKernelGGL(epx::dispatch_tm_kernel<512>, dim3(nblk), dim3(epx::NTHR), 0, stream,
++                       reinterpret_cast<const uint4*>(x.data_ptr()), logits.data_ptr<float>(), ids_out.data_ptr<int>(),
++                       w_out.data_ptr<float>(), P, ctrl.data_ptr<int>(), (int)m, (int)rank, inc);
++  check_launch("dispatch_tm_kernel");
++}
++
++void combine_slots_push(torch::Tensor y, torch::Tensor peers, torch::Tensor ctrl, int64_t m, int64_t rank,
++                        int64_t nblk) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  TORCH_CHECK(epx::CTOT % nblk == 0 && nblk % epx::NR == 0);
++  hipLaunchKernelGGL(epx::combine_slots_push_kernel, dim3(nblk), dim3(epx::NTHR), 0, stream,
++                     reinterpret_cast<const uint4*>(y.data_ptr()), P, ctrl.data_ptr<int>(), (int)m, (int)rank,
++                     epx::CTOT / (unsigned)nblk);
++  check_launch("combine_slots_push_kernel");
++}
++
++void combine_reduce(torch::Tensor out, torch::Tensor peers, torch::Tensor ctrl, int64_t m, int64_t rank,
++                    int64_t nblk) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  hipLaunchKernelGGL(epx::combine_reduce_kernel, dim3(nblk), dim3(epx::NTHR), 0, stream,
++                     reinterpret_cast<uint4*>(out.data_ptr()), P, ctrl.data_ptr<int>(), (int)m, (int)rank);
++  check_launch("combine_reduce_kernel");
++}
++
++
++void bw_pull(torch::Tensor peers, int64_t rank, int64_t bpp, int64_t bytes, int64_t self, torch::Tensor sink) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  hipLaunchKernelGGL(epx::bw_pull_kernel, dim3(epx::NR * bpp), dim3(256), 0, stream, P, (int)rank, (int)bpp, (int)bytes, (int)self,
++                     reinterpret_cast<uint4*>(sink.data_ptr()));
++  check_launch("bw_pull_kernel");
++}
++
++
++void ext_push_test(torch::Tensor y, torch::Tensor peers, int64_t m, int64_t rank, int64_t nblk, int64_t q8) {
++  auto P = make_peers(peers);
++  auto stream = at::hip::getCurrentHIPStream();
++  TORCH_CHECK(epx::CTOT % nblk == 0);
++  hipLaunchKernelGGL(epx::ext_push_test_kernel, dim3(nblk), dim3(epx::NTHR), 0, stream,
++                     reinterpret_cast<const uint4*>(y.data_ptr()), P, (int)m, (int)rank, epx::CTOT / (unsigned)nblk, (int)q8);
++  check_launch("ext_push_test_kernel");
++}
++
++int64_t total_bytes() { return (int64_t)epx::TOTAL; }
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
++  mod.def("dispatch", &dispatch);
++  mod.def("combine", &combine);
++  mod.def("sort", &sort);
++  mod.def("dispatch_fused", &dispatch_fused);
++  mod.def("bw", &bw);
++  mod.def("bw_pull", &bw_pull);
++  mod.def("ext_push_test", &ext_push_test);
++  mod.def("dispatch_tm", &dispatch_tm);
++  mod.def("combine_slots_push", &combine_slots_push);
++  mod.def("combine_reduce", &combine_reduce);
++  mod.def("off_cs", []() { return (int64_t)epx::OFF_CS; });
++  mod.def("total_bytes", &total_bytes);
++  mod.def("off_rx", []() { return (int64_t)epx::OFF_RX; });
++  mod.def("off_rs", []() { return (int64_t)epx::OFF_RS; });
++  mod.def("off_ri", []() { return (int64_t)epx::OFF_RI; });
++  mod.def("off_rw", []() { return (int64_t)epx::OFF_RW; });
++  mod.def("off_fl", []() { return (int64_t)epx::OFF_FL; });
++  mod.def("off_prof", []() { return (int64_t)epx::OFF_PROF; });
++}
+diff --git a/kernel_src/ep_exchange.py b/kernel_src/ep_exchange.py
+new file mode 100644
+index 0000000..b8a3379
+--- /dev/null
++++ b/kernel_src/ep_exchange.py
+@@ -0,0 +1,179 @@
++"""Low-latency intra-node EP=8 dispatch/combine (P2P stores into mori-shmem symmetric buffers,
++per-peer monotone arrival counters, device epochs).  Drop-in for mori's IntraNode dispatch/combine in
++region.py:
++
++    ex = get_exchange(ctx)
++    recv_x, recv_w, recv_scale, recv_ids, recv_num = ex.dispatch(x_q, topk_w, x_scale, topk_ids)
++    y = fused_moe(recv_x, ..., num_local_tokens=recv_num)         # rows [0, 8m): row = src*m + t
++    out = ex.combine(y, topk_ids)                                   # bf16 [m, H]
++
++Buffers are allocated once per process (first, eager call); all ranks must call in lockstep.
++"""
++import os
++
++import torch
++
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_EXT = None
++_EX = {}
++
++
++def _ext():
++    global _EXT
++    if _EXT is None:
++        from torch.utils.cpp_extension import load
++        flags = ["-O3", "--offload-arch=gfx942"]
++        for k in ("EPX_BPP", "EPX_CBPP", "EPX_FENCE", "EPX_PROF", "EPX_EARLY_SORT", "EPX_ACQ", "EPX_SLP"):
++            if os.environ.get(k):
++                flags.append(f"-D{k}={int(os.environ[k])}")
++        tag = "_".join(f for f in flags[2:]).replace("-D", "").replace("=", "")
++        _EXT = load(name="ep_exchange" + (("_" + tag) if tag else ""),
++                    sources=[os.path.join(_HERE, "ep_exchange.hip")],
++                    extra_cflags=["-O3"], extra_cuda_cflags=flags, verbose=False)
++    return _EXT
++
++
++class Exchange:
++    def __init__(self, rank, world, hidden=4096, topk=8, maxt=128):
++        import torch.distributed as dist
++        from mori.shmem import api as shm
++        assert world == 8 and hidden == 4096 and topk == 8 and maxt == 128
++        ext = _ext()
++        self.ext, self.rank, self.world, self.h, self.topk, self.maxt = ext, rank, world, hidden, topk, maxt
++        nbytes = ext.total_bytes()
++        torch.cuda.synchronize()
++        ptr = shm.shmem_malloc(nbytes)
++        assert ptr != 0, "shmem_malloc failed"
++        from mori.shmem.tensor_utils import MoriShmemBuffer
++        self.buf = torch.as_tensor(MoriShmemBuffer(ptr, nbytes, torch.uint8), device="cuda")
++        self.buf.zero_()
++        peers = [ptr if p == rank else shm.shmem_ptr_p2p(ptr, rank, p) for p in range(world)]
++        assert all(peers), "peer not P2P reachable"
++        self.peers = torch.tensor(peers, dtype=torch.int64)
++        self.ctrl = torch.zeros(2, dtype=torch.int32, device="cuda")
++        rows = world * maxt
++        b = self.buf
++        self.recv_x = b[ext.off_rx():ext.off_rx() + rows * hidden].view(torch.float8_e4m3fnuz).view(rows, hidden)
++        self.recv_s = b[ext.off_rs():ext.off_rs() + rows * (hidden // 128) * 4].view(torch.float32).view(rows, hidden // 128)
++        self.recv_i = b[ext.off_ri():ext.off_ri() + rows * topk * 4].view(torch.int32).view(rows, topk)
++        self.recv_w = b[ext.off_rw():ext.off_rw() + rows * topk * 4].view(torch.float32).view(rows, topk)
++        self.nrows = {}
++        torch.cuda.synchronize()
++        # CPU (gloo) barrier: every rank has zeroed its counters before any peer can signal into them.
++        # NOT the default-group barrier: on "cpu:gloo,cuda:nccl" that is an NCCL op whose completion event
++        # the NCCL watchdog may still poll during the first CUDA-graph capture -> hipErrorCapturedEvent
++        # kills the process (seen ~1 in 7 runs).
++        g = dist.new_group(backend="gloo")
++        dist.barrier(group=g)
++        torch.cuda.synchronize()
++
++    def push_args(self):
++        """(peer base pointers [8] (int64 list), off_cs, off_fl, CTOT) for an external combine producer."""
++        return [int(v) for v in self.peers.tolist()], int(self.ext.off_cs()), int(self.ext.off_fl()), 1024
++
++    def num_rows(self, m):
++        t = self.nrows.get(m)
++        if t is None:
++            t = self.nrows[m] = torch.full((1,), self.world * m, dtype=torch.int32, device="cuda")
++        return t
++
++    def dispatch(self, x_q, topk_w, x_scale, topk_ids):
++        m = x_q.shape[0]
++        assert m <= self.maxt
++        ids = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
++        self.ext.dispatch(x_q.contiguous(), x_scale.contiguous(), ids.contiguous(), topk_w.contiguous(),
++                          self.peers, self.ctrl, m, self.rank)
++        return self.recv_x, self.recv_w, self.recv_s, self.recv_i, self.num_rows(m)
++
++    def dispatch_fused(self, x, logits):
++        """Routing (softmax top-8, renormalised) + 1x128 fp8 quant + dispatch in one kernel.
++        Returns (topk_w, topk_ids, recv_x, recv_w, recv_scale, recv_ids, recv_num)."""
++        m = x.shape[0]
++        assert m <= self.maxt and x.dtype == torch.bfloat16 and logits.dtype == torch.float32
++        ids = torch.empty((m, self.topk), dtype=torch.int32, device=x.device)
++        w = torch.empty((m, self.topk), dtype=torch.float32, device=x.device)
++        self.ext.dispatch_fused(x.contiguous(), logits.contiguous(), ids, w, self.peers, self.ctrl, m, self.rank,
++                                None, None, None, None, 0, 0)
++        return w, ids, self.recv_x, self.recv_w, self.recv_s, self.recv_i, self.num_rows(m)
++
++    def dispatch_tm(self, x, logits, cpw=None):
++        """Same outputs/wire format as dispatch_fused, token-major: one 4-wave block per token (cpw=1024) or per
++        half token (cpw=512) routes + quantises the token once and pushes it to every routed rank."""
++        m = x.shape[0]
++        assert m <= self.maxt and x.dtype == torch.bfloat16 and logits.dtype == torch.float32
++        if cpw is None:
++            cpw = self.tm_cpw(m)
++        ids = torch.empty((m, self.topk), dtype=torch.int32, device=x.device)
++        w = torch.empty((m, self.topk), dtype=torch.float32, device=x.device)
++        self.ext.dispatch_tm(x.contiguous(), logits.contiguous(), ids, w, self.peers, self.ctrl, m, self.rank, cpw)
++        return w, ids, self.recv_x, self.recv_w, self.recv_s, self.recv_i, self.num_rows(m)
++
++    @staticmethod
++    def tm_cpw(m):
++        v = os.environ.get("EPX_TM_CPW")
++        if v:
++            return int(v)
++        return 1024 if m >= 128 else 512
++
++    def combine_slots_push(self, y, m, nblk=None):
++        """Stand-alone producer of the slot combine (what a GEMM2 tile epilogue does in place):
++        slot(t, j) on the token owner <- bf16(recv_w[r, j] * y[r]) for local experts j of recv row r."""
++        self.ext.combine_slots_push(y, self.peers, self.ctrl, m, self.rank, nblk or 8 * 16)
++
++    def combine_reduce(self, m, out=None, nblk=None):
++        """Consumer of the slot combine: waits for every rank's producers, out[t] = sum_j slot(t, j)."""
++        if out is None:
++            out = torch.empty((m, self.h), dtype=torch.bfloat16, device=self.buf.device)
++        self.ext.combine_reduce(out, self.peers, self.ctrl, m, self.rank, nblk or max(32, m))
++        return out
++
++    def dispatch_sorted(self, x, logits):
++        """dispatch_fused + expert-sorted layout for the aiter ASM fmoe (moe_sorting output, BM=32, computed
++        by the waiting block right after all peers arrived) + transposed a1 scales [32, 8m].
++        Returns (topk_w, topk_ids, recv_x, recv_scale_t, sorted_ids, sorted_w, sorted_eids, num_valid)."""
++        m = x.shape[0]
++        assert m <= self.maxt and x.dtype == torch.bfloat16 and logits.dtype == torch.float32
++        ids = torch.empty((m, self.topk), dtype=torch.int32, device=x.device)
++        w = torch.empty((m, self.topk), dtype=torch.float32, device=x.device)
++        so = self.sort_bufs()
++        self.ext.dispatch_fused(x.contiguous(), logits.contiguous(), ids, w, self.peers, self.ctrl, m, self.rank,
++                                so[0], so[1], so[2], so[3], self.pad_empty, 1)
++        return (w, ids, self.recv_x, self.recv_s) + so
++
++    pad_empty = 0
++
++    def sort_bufs(self):
++        if not hasattr(self, "_so"):
++            rows, ne, bm = self.world * self.maxt, 128, 32
++            npad = (rows * self.topk + ne * bm - self.topk + bm - 1) // bm * bm
++            dev = self.buf.device
++            self._so = (torch.empty(npad, dtype=torch.int32, device=dev), torch.empty(npad, dtype=torch.float32, device=dev),
++                        torch.empty(npad // bm, dtype=torch.int32, device=dev), torch.empty(2, dtype=torch.int32, device=dev))
++            self.y = torch.zeros((rows, self.h), dtype=torch.bfloat16, device=dev)   # persistent moe_buf, kept zero
++        return self._so
++
++    # EPX_CQ8=<blocks per peer> (0 = bf16 partials): int8 + 1x128 f32 scale combine payload
++    cq8 = int(os.environ.get("EPX_CQ8", "16"))
++
++    def combine(self, y, topk_ids, out=None, q8=None, ext_push=False, slots=False):
++        """ext_push=True: the partials were already pushed into the owners' staging by an external producer
++        (a GEMM2 tile epilogue using epx_device.h, with the same q8 format) which also bumped the combine
++        counters by a total of CTOT=1024 per (owner, src) per call; only the wait + sum runs here."""
++        m = topk_ids.shape[0]
++        if out is None:
++            out = torch.empty((m, self.h), dtype=torch.bfloat16, device=topk_ids.device)
++        ids = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
++        # slots=True: y is [8, rows, H]; row j*rows + r = j-th local expert's output for recv row r (summed here)
++        zy = 2 if ext_push else (3 if slots else (1 if y is getattr(self, "y", None) else 0))
++        assert not slots or (self.cq8 if q8 is None else q8)
++        self.ext.combine(y if y is not None else out, ids.contiguous(), out, self.peers, self.ctrl, m, self.rank,
++                         zy, self.cq8 if q8 is None else q8)
++        return out
++
++
++def get_exchange(ctx):
++    key = (ctx["rank"], ctx["world_size"])
++    if key not in _EX:
++        _EX[key] = Exchange(ctx["rank"], ctx["world_size"], ctx["hidden"], ctx["topk"],
++                            ctx["max_tokens_per_rank"])
++    return _EX[key]
+diff --git a/kernel_src/epx_device.h b/kernel_src/epx_device.h
+new file mode 100644
+index 0000000..c084fd0
+--- /dev/null
++++ b/kernel_src/epx_device.h
+@@ -0,0 +1,79 @@
++// epx_device.h -- producer side of the exchange-lane combine, for a GEMM2 epilogue in ANOTHER kernel
++// (standalone: only hip_runtime; ep_exchange.hip static_asserts that the layout matches).
++//
++// Protocol (per call; every rank runs the same producer grid):
++//   1. for every finished partial row piece (recv row r = q*m + t, q = token owner, my rank = rank):
++//        slot = rank * MAXT + t on the OWNER q; write its 4096 cols (any order, any number of WGs, each
++//        column written exactly once per call) with push_q8_8 (int8 + 1x128 scale, Exchange.cq8 != 0) or
++//        push_bf16_8 (bf16, cq8 == 0), using peer[q] = Exchange.push_args()[0][q] and off_cs.
++//        Only rows that route to >= 1 local expert need pushing (the reducer reads only routed q's).
++//   2. EVERY producer WG, once per call, after its last push (all threads reach it):
++//        push_signal(peer, off_fl, rank, CTOT / n_producer_wgs)   -> totals CTOT per (owner, src) per call.
++//   3. host: out = ex.combine(None, topk_ids, ext_push=True)  (waits e*CTOT per src, sums, bf16 out).
++// Ordering is the exchange lane's (every rank talks to every rank each call, so single buffering is safe).
++#pragma once
++#include <hip/hip_runtime.h>
++#include <stdint.h>
++
++namespace epxd {
++constexpr int H = 4096, NR = 8, MAXT = 128, SDIM = H / 128;
++constexpr size_t CQ_S = (size_t)NR * MAXT * H;  // int8 layout: f32 scales start at off_cs + CQ_S
++constexpr unsigned CTOT = 1024;
++
++typedef unsigned v4u_ __attribute__((ext_vector_type(4)));
++typedef unsigned v2u_ __attribute__((ext_vector_type(2)));
++// write-through system-coherent stores; s_nop: inline asm hides the store-data VGPR hazard from the compiler
++__device__ __forceinline__ void st16(void* p, uint4 v) {
++  v4u_ x = {v.x, v.y, v.z, v.w};
++  asm volatile("global_store_dwordx4 %0, %1, off sc0 sc1\n\ts_nop 1" ::"v"(p), "v"(x) : "memory");
++}
++__device__ __forceinline__ void st8(void* p, uint2 v) {
++  v2u_ x = {v.x, v.y};
++  asm volatile("global_store_dwordx2 %0, %1, off sc0 sc1" ::"v"(p), "v"(x) : "memory");
++}
++__device__ __forceinline__ void st4(void* p, float v) {
++  asm volatile("global_store_dword %0, %1, off sc0 sc1" ::"v"(p), "v"(__float_as_uint(v)) : "memory");
++}
++__device__ __forceinline__ uint32_t bf2pk(float lo, float hi) {
++  uint32_t a = __float_as_uint(lo), b = __float_as_uint(hi);
++  a += 0x7fffu + ((a >> 16) & 1u);
++  b += 0x7fffu + ((b >> 16) & 1u);
++  return (a >> 16) | (b & 0xffff0000u);
++}
++
++// Lane holds 8 consecutive columns [col, col+8) of the row (col % 8 == 0); the 16 lanes (lane & ~15 aligned,
++// ALL active) of a 128-col group [col & ~127, +128) call it together (shfl over 16 lanes).
++__device__ __forceinline__ void push_q8_8(char* owner_base, long long off_cs, int slot, int col, const float* f) {
++  float am = 0.f;
++#pragma unroll
++  for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(f[i]));
++  am = fmaxf(am, __shfl_xor(am, 1));
++  am = fmaxf(am, __shfl_xor(am, 2));
++  am = fmaxf(am, __shfl_xor(am, 4));
++  am = fmaxf(am, __shfl_xor(am, 8));
++  const float inv = am > 0.f ? 127.0f / am : 0.f;
++  uint32_t w[2];
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    uint32_t r = 0;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) r |= ((uint32_t)(int)rintf(f[4 * i + k] * inv) & 0xffu) << (8 * k);
++    w[i] = r;
++  }
++  char* cs = owner_base + off_cs;
++  st8(cs + (size_t)slot * H + col, make_uint2(w[0], w[1]));
++  if ((col & 127) == 0) st4(cs + CQ_S + ((size_t)slot * SDIM + (col >> 7)) * 4, am * (1.0f / 127.0f));
++}
++__device__ __forceinline__ void push_bf16_8(char* owner_base, long long off_cs, int slot, int col, const float* f) {
++  st16(owner_base + off_cs + ((size_t)slot * H + col) * 2,
++       make_uint4(bf2pk(f[0], f[1]), bf2pk(f[2], f[3]), bf2pk(f[4], f[5]), bf2pk(f[6], f[7])));
++}
++// Release this WG's pushes and bump every owner's combine counter [NR + rank] by inc. All threads.
++__device__ __forceinline__ void push_signal(char* const* peer, long long off_fl, int rank, unsigned inc) {
++  asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
++  __syncthreads();
++  if (threadIdx.x < NR)
++    __hip_atomic_fetch_add(reinterpret_cast<unsigned*>(peer[threadIdx.x] + off_fl) + NR + rank, inc,
++                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++}
++}  // namespace epxd
+diff --git a/kernel_src/fw_build.py b/kernel_src/fw_build.py
+new file mode 100644
+index 0000000..9ac67c2
+--- /dev/null
++++ b/kernel_src/fw_build.py
+@@ -0,0 +1,58 @@
++"""JIT build of kernel_src/fw_moe.hip -> <workspace>/build/fw_moe_<hash>.so (paths relative to this file)."""
++import ctypes
++import fcntl
++import hashlib
++import os
++import subprocess
++
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_BUILD = os.path.join(os.path.dirname(_HERE), "build")
++_LIB = None
++G2_WGS = 16 * 16   # fw_g2 grid (HID/256 x NLOC)
++
++
++def lib():
++    global _LIB
++    if _LIB is not None:
++        return _LIB
++    src = os.path.join(_HERE, "fw_moe.hip")
++    flags = ["--offload-arch=gfx942", "-O3", "-shared", "-fPIC", "-std=c++17"]
++    flags += os.environ.get("FW_DEFS", "").replace(",", " ").split()   # A/B knobs, e.g. FW_DEFS="-DFW_SS=0"
++    h = hashlib.sha1(open(src, "rb").read() + " ".join(flags).encode()).hexdigest()[:12]
++    os.makedirs(_BUILD, exist_ok=True)
++    so = os.path.join(_BUILD, f"fw_moe_{h}.so")
++    if not os.path.exists(so):
++        with open(os.path.join(_BUILD, ".fw_moe.lock"), "w") as lk:
++            fcntl.flock(lk, fcntl.LOCK_EX)
++            if not os.path.exists(so):
++                tmp = so + f".tmp{os.getpid()}"
++                subprocess.check_call(["/opt/rocm/bin/hipcc", *flags, src, "-o", tmp])
++                os.replace(tmp, so)
++            fcntl.flock(lk, fcntl.LOCK_UN)
++    L = ctypes.CDLL(so)
++    L.fw_moe_launch.restype = ctypes.c_int
++    L.fw_moe_launch.argtypes = [ctypes.c_void_p] * 14 + [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
++    _LIB = L
++    return L
++
++
++def shuffle_w1(w1):
++    """[16, 3072, 4096] fp8 -> step-major [kb32][e][rowgroup96][gu2][h2][g4][r16][16B]: one 4 KB chunk per
++    (kb, expert, 16-row group); at a given kb every wave of the grid reads inside one contiguous 6 MB window."""
++    import torch
++    e = w1.shape[0]
++    v = w1.view(torch.uint8).view(e, 2, 24, 4, 16, 32, 4, 2, 16)
++    return v.permute(5, 0, 2, 3, 1, 7, 6, 4, 8).contiguous().view(w1.dtype).view(-1)
++
++
++def shuffle_w2(w2):
++    """[16, 4096, 1536] fp8 -> step-major [st24][e][pair64][q2][sub2][g4][r16][16B]: one 4 KB chunk per
++    (st, expert, pair of 32-row groups) = one fw_g2 wave's step."""
++    import torch
++    e = w2.shape[0]
++    if "-DFW_G2F8=0" not in os.environ.get("FW_DEFS", "").replace(",", " ").split():
++        # fp8 GEMM2 (FW_G2F8, default): a lane's 16 B per subtile = k {c*32 + g*8 + i}: c = 16x16x32 MFMA chunk
++        v = w2.view(torch.uint8).view(e, 64, 2, 2, 16, 24, 2, 4, 8)
++        return v.permute(5, 0, 1, 2, 3, 7, 4, 6, 8).contiguous().view(w2.dtype).view(-1)
++    v = w2.view(torch.uint8).view(e, 64, 2, 2, 16, 24, 4, 16)
++    return v.permute(5, 0, 1, 2, 3, 6, 4, 7).contiguous().view(w2.dtype).view(-1)
+diff --git a/kernel_src/fw_moe.hip b/kernel_src/fw_moe.hip
+new file mode 100644
+index 0000000..b14847b
+--- /dev/null
++++ b/kernel_src/fw_moe.hip
+@@ -0,0 +1,994 @@
++// fused_whole lane: weight-read-once grouped MoE GEMMs for the EP=8 layer (gfx942).
++//   fw_g1: per (expert, 96-col gate/up block; 6 compute waves + 1 loader, 256 WGs = one wave on 304 CUs): builds the expert's token list from the mori-received ids
++//          (deterministic, no sort kernel), zeroes its slice of y, then GEMM1 over ALL the expert's rows
++//          (<=128 per pass) with fp8 MFMA + 128x128 / 1x128 block scales, SiLU(gate)*up -> bf16 inter.
++//   fw_g2: per (expert, 256-col block of the 4096 output; 4 waves x 64 rows, 256 WGs = one wave): GEMM2 bf16 MFMA (fp8 weights up-converted
++//          exactly to bf16), weighted by the routing weight, atomically added (bf16x2) into y.
++// Every weight byte is read exactly once per call (tokens are the MFMA N dimension).
++#include <hip/hip_runtime.h>
++#include <stdint.h>
++
++typedef float f4 __attribute__((ext_vector_type(4)));
++typedef short s4 __attribute__((ext_vector_type(4)));
++typedef long l2 __attribute__((ext_vector_type(2)));
++typedef float fl2 __attribute__((ext_vector_type(2)));
++typedef __bf16 bf2 __attribute__((ext_vector_type(2)));
++
++#define HID 4096
++#define INTER 1536
++#define NLOC 16
++#define MAXCAP 1024
++#define BSTR 144   // LDS row stride (128 B payload + 16 B pad)
++#define D 2       // pipeline depth (stages in flight)
++#define PASS 96   // max tokens per pass (6 MFMA token tiles)
++#ifndef FW_SS
++#define FW_SS 1   // single-local-expert rows: plain y stores instead of bf16 atomics in fw_g2
++#endif
++#ifndef FW_G2NB
++#define FW_G2NB 1 // fw_g2: no barrier after the lst fill (loader starts its inter loads at once)
++#endif
++#define SS_FLAG 0x40000000
++#ifndef FW_SLOT
++#define FW_SLOT 1 // every (token, local expert) row gets its own y slot (y + (slot*cap + tok)*HID), plain stores only;
++                  // the combine sums the token's slots (no y atomics, no y zeroing). slot = local-expert rank in topk order
++#endif
++#define SLOT_SH 20
++#ifndef G12_QAT
++#define G12_QAT 0
++#endif
++#ifndef FW_G12
++#define FW_G12 1  // 1: g1+g2 in ONE launch (g2 tiles wait on per-expert readiness, sc0 sc1 handoff, no fences)
++#endif
++#ifndef FW_G2F8
++#define FW_G2F8 1 // inter as fp8 (per (token, 96-col g1 tile) scale, quantized in g1's epilogue) + fp8 MFMA in g2
++#endif
++#ifndef G2RSC
++#define G2RSC 1   // fp8 g2: MFMAs accumulate straight into acc, which is kept in units of the current (token x w2 block) scale
++                  // segment; acc is rescaled by S_old/S_new only where a 32-k chunk starts a new inter (96-col) or w2 (128-k)
++                  // block (24 of the 48 chunks), instead of one temp MFMA + scale FMA per chunk. -DG2RSC=0: per-chunk scale FMA
++#endif
++#ifndef G2BL
++#define G2BL 1    // fp8 g2 LDS B rows as [g4][chunk2][8 B]: a lane's two 32-k chunk pieces are one 16 B read (needs G2RSC)
++#endif
++#define IROWB (INTER * 2)   // inter row stride in bytes (bf16 buffer; the fp8 path uses [0,1536) + 16 f32 scales at 1536)
++#define SYS __HIP_MEMORY_SCOPE_SYSTEM
++// fw_g12 ctl block (ints): per-(expert, g1 tile) ready flags | per-expert done tiles | list ready | ready queue | tick | qn | fin
++#define CT_FLAG 0
++#define CT_DONE 256
++#define CT_LIST 272
++#define CT_Q 288
++#define CT_TICK 304
++#define CT_QN 305
++#define CT_FIN 306
++#define CT_N 512
++#ifndef FW_TSLP
++#define FW_TSLP 8   // s_sleep in the g2 ticket/list waits of fw_g12
++#endif
++#ifndef FW_NSLP
++#define FW_NSLP 4   // s_sleep in the g2 need() g1-tile flag wait
++#endif
++#ifdef FW_PROF
++__device__ long long g_prof[1024 * 4];
++extern "C" int fw_prof_get(void* dst) { return (int)hipMemcpyFromSymbol(dst, HIP_SYMBOL(g_prof), sizeof(g_prof), 0, hipMemcpyDeviceToHost); }
++#define PROF(i, v) do { if (threadIdx.x == 0) g_prof[blockIdx.x * 4 + (i)] = (v); } while (0)
++#else
++#define PROF(i, v) do {} while (0)
++#endif
++template <typename T> __device__ __forceinline__ T ld_coh(const T* p) { return __hip_atomic_load((T*)p, __ATOMIC_RELAXED, SYS); }
++template <typename T> __device__ __forceinline__ void st_coh(T* p, T v) { __hip_atomic_store(p, v, __ATOMIC_RELAXED, SYS); }
++
++__device__ __forceinline__ unsigned short f2bf(float f) {
++  unsigned int u = __float_as_uint(f);
++  u += 0x7fffu + ((u >> 16) & 1u);
++  return (unsigned short)(u >> 16);
++}
++
++// Deterministic list of the received tokens routed to global expert gid (ascending token order).
++__device__ __forceinline__ int build_list(int gid, const int* ids, const float* wts, int n, int* sTok, float* sW,
++                                          int* sWave) {
++  const int tid = threadIdx.x, lane = tid & 63, wv = tid >> 6;
++  int cnt = 0;
++  for (int b = 0; b < n; b += 256) {
++    const int t = b + tid;
++    int f = 0;
++    float w = 0.f;
++    if (t < n) {
++      const int4* ip = (const int4*)(ids + (size_t)t * 8);
++      int4 i0 = ip[0], i1 = ip[1];
++      int j = -1;
++      j = (i0.x == gid) ? 0 : j; j = (i0.y == gid) ? 1 : j; j = (i0.z == gid) ? 2 : j; j = (i0.w == gid) ? 3 : j;
++      j = (i1.x == gid) ? 4 : j; j = (i1.y == gid) ? 5 : j; j = (i1.z == gid) ? 6 : j; j = (i1.w == gid) ? 7 : j;
++      if (j >= 0) { f = 1; w = wts[(size_t)t * 8 + j]; }
++    }
++    unsigned long long m = __ballot(f);
++    int pre = __popcll(m & ((1ull << lane) - 1ull));
++    if (lane == 0) sWave[wv] = __popcll(m);
++    __syncthreads();
++    int off = cnt;
++    for (int i = 0; i < wv; i++) off += sWave[i];
++    int tot = sWave[0] + sWave[1] + sWave[2] + sWave[3];
++    if (f) { sTok[off + pre] = t; if (sW) sW[off + pre] = w; }
++    cnt += tot;
++    __syncthreads();
++  }
++  return cnt;
++}
++
++// ------------------------------------------------------------------------------------------------ GEMM1
++// WG = 4 compute waves (16 gate + 16 up weight rows each, all tokens of the pass) + 1 loader wave that streams
++// the token tile (B) into double-buffered LDS, so the compute waves' vmcnt queue holds only weight loads
++// (DA stages deep) and is never drained by the L2 gathers.
++struct G1Args {
++  const uint8_t* x; const float* xs; const int* ids; const float* wts; const int* total;
++  const uint8_t* w1; const float* w1s; unsigned short* inter; int* lst_tok; float* lst_w; int* cnt;
++  unsigned short* y; int rank; int cap; int zero_y;
++};
++
++#ifndef FW_WNT
++#define FW_WNT 1  // w1/w2 weight streams use nontemporal (nt) loads: read-once data, ~2-5% faster GEMM phase on the power-capped part
++#endif
++template <typename T> __device__ __forceinline__ T WLD(const T* p) {
++  static_assert(sizeof(T) == 16, "16 B weight loads");
++#if FW_WNT
++  return __builtin_bit_cast(T, __builtin_nontemporal_load((const l2*)p));
++#else
++  return *p;
++#endif
++}
++#ifndef FW_OOB
++#define FW_OOB 1  // tail / padded-row loads go out of the buffer range (return 0, no memory traffic) instead of clamped re-loads
++#endif
++#define OOB_OFF 0x7ffff000
++#ifndef G2OOB
++#define G2OOB 1   // g2 loader: padded rows / tail stages of the inter gather out of range too (fused path)
++#endif
++__device__ __forceinline__ __amdgpu_buffer_rsrc_t mk_rs(const void* p) {
++  return __builtin_amdgcn_make_buffer_rsrc((void*)p, 0, 0x7ff00000, 0x00020000);
++}
++#ifndef G1PF
++#define G1PF 0    // >0: one extra wave per g1 WG pulls the WG's weights G1PF steps ahead of the compute waves into L2
++#endif
++#ifndef G2PF
++#define G2PF 0    // same for g2
++#endif
++#define NTHR ((5 + (G2PF > 0)) * 64)
++#ifndef G1NW
++#define G1NW 6
++#endif
++#define G1THR ((G1NW + 1 + (G1PF > 0)) * 64)
++#ifndef G1D
++#define G1D 2      // weight stages in flight per compute wave (GEMM1)
++#endif
++#ifndef G2D
++#define G2D 2      // (GEMM2)
++#endif
++#define SB_BYTES (PASS * BSTR)
++
++template <int NT, bool COH = false>
++__device__ void g1_pass(const G1Args& a, int e, int nb, int p0, int np, const short* sTok, uint8_t* sB, float* sS,
++                        const float* sWs, float* sAm = nullptr) {
++  const int tid = threadIdx.x, lane = tid & 63, w = tid >> 6;
++  if (w == G1NW) {
++    // ---------------- loader wave: B(kb) = x[tok][kb*128 .. +128] (fp8) + xs[tok][kb]
++    constexpr int NC = NT * 2;   // 16B chunks per lane per stage (NT*16 rows * 8 chunks / 64 lanes)
++    constexpr int LD = (NT <= 3) ? 4 : 2;   // loader stages in flight
++    uint4 Bq[LD][NC];
++    float sq0[LD], sq1[LD];
++#if FW_OOB
++    const __amdgpu_buffer_rsrc_t xrs = mk_rs(a.x), srs = mk_rs(a.xs);
++    // rows >= np and stages >= 32 read out of range (0, no traffic); vmcnt accounting stays exact
++    auto ld = [&](int sl, int kb) __attribute__((always_inline)) {
++#pragma unroll
++      for (int i = 0; i < NC; i++) {
++        const int c = lane + 64 * i, row = c >> 3, part = c & 7;
++        const int off = (row < np && kb < 32) ? sTok[p0 + min(row, np - 1)] * HID + kb * 128 + part * 16 : OOB_OFF;
++        Bq[sl][i] = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(xrs, off, 0, 0));
++      }
++      const int o0 = (lane < np && kb < 32) ? (sTok[p0 + min(lane, np - 1)] * 32 + kb) * 4 : OOB_OFF;
++      const int o1 = (lane + 64 < np && kb < 32) ? (sTok[p0 + min(lane + 64, np - 1)] * 32 + kb) * 4 : OOB_OFF;
++      sq0[sl] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(srs, o0, 0, 0));
++      sq1[sl] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(srs, o1, 0, 0));
++    };
++#define G1LKB(k) (k)
++#else
++    auto ld = [&](int sl, int kb) __attribute__((always_inline)) {
++#pragma unroll
++      for (int i = 0; i < NC; i++) {
++        const int c = lane + 64 * i, row = c >> 3, part = c & 7;
++        // unconditional (clamped) gathers keep the vmcnt accounting exact (no vmcnt(0) per step);
++        // rows >= np hold a valid duplicate row whose results are discarded by the epilogue
++        uint4 v = *(const uint4*)(a.x + (size_t)sTok[p0 + min(row, np - 1)] * HID + kb * 128 + part * 16);
++        Bq[sl][i] = v;
++      }
++      sq0[sl] = a.xs[(size_t)sTok[p0 + min(lane, np - 1)] * 32 + kb];
++      sq1[sl] = a.xs[(size_t)sTok[p0 + min(lane + 64, np - 1)] * 32 + kb];
++    };
++#define G1LKB(k) min(k, 31)
++#endif
++    auto st = [&](int sl, int buf) __attribute__((always_inline)) {
++      uint8_t* b = sB + buf * SB_BYTES;
++#pragma unroll
++      for (int i = 0; i < NC; i++) {
++        const int c = lane + 64 * i, row = c >> 3, part = c & 7;
++        *(uint4*)(b + row * BSTR + part * 16) = Bq[sl][i];
++      }
++      sS[buf * 128 + lane] = sq0[sl];
++      sS[buf * 128 + 64 + lane] = sq1[sl];
++    };
++#pragma unroll
++    for (int q = 0; q < LD; q++) ld(q, q);
++    st(0, 0);
++    ld(0, LD);
++    __syncthreads();
++    // invariant at step kb: ring slot (kb+1)%LD holds stage kb+1
++    // literal ring slots (a loop index here leaves Bq in scratch)
++#define G1LSTEP(J) { const int kb = kb0 + J; if (kb + 1 < 32) st(((J) + 1) % LD, (kb + 1) & 1); \
++        ld(((J) + 1) % LD, G1LKB(kb + 1 + LD)); __syncthreads(); }
++#pragma unroll 1
++    for (int kb0 = 0; kb0 < 32; kb0 += LD) {
++      if constexpr (LD == 4) { G1LSTEP(0) G1LSTEP(1) G1LSTEP(2) G1LSTEP(3) }
++      else if constexpr (LD == 3) { G1LSTEP(0) G1LSTEP(1) G1LSTEP(2) }
++      else { G1LSTEP(0) G1LSTEP(1) }
++    }
++#if FW_G2F8
++    __syncthreads();   // matches the compute waves' amax-exchange barrier in the epilogue
++#endif
++    return;
++  }
++#if G1PF > 0
++  if (w == G1NW + 1) {
++    // L2 prefetcher: the WG's 6 x 4 KB weight chunks of step kb are contiguous (24 KB = 3 x 64 lanes x 128 B lines)
++    constexpr size_t KBS = (size_t)NLOC * (INTER / 16) * 4096;
++    const uint8_t* pb = a.w1 + ((size_t)e * (INTER / 16) + nb * G1NW) * 4096 + lane * 128;
++    int r[G1PF][3];
++    int acc = 0;
++    auto pf = [&](int slot, int kb) __attribute__((always_inline)) {
++      const uint8_t* q = pb + (size_t)kb * KBS;
++      r[slot][0] = *(const int*)q; r[slot][1] = *(const int*)(q + 8192); r[slot][2] = *(const int*)(q + 16384);
++    };
++#pragma unroll
++    for (int q = 0; q < G1PF; q++) pf(q, min(G1D + q, 31));
++    __syncthreads();
++#pragma unroll 1
++    for (int kb0 = 0; kb0 < 32; kb0 += G1PF) {
++#pragma unroll
++      for (int j = 0; j < G1PF; j++) {
++        const int kb = kb0 + j;
++        acc ^= r[j][0] ^ r[j][1] ^ r[j][2];
++        pf(j, min(kb + G1D + G1PF, 31));
++        __syncthreads();
++      }
++    }
++#pragma unroll
++    for (int j = 0; j < G1PF; j++) acc ^= r[j][0] ^ r[j][1] ^ r[j][2];
++    if (acc == 0x7f3a5c1d) sS[lane] = 0.f;   // keeps the loads alive; never true in practice (sS rewritten per step)
++    return;
++  }
++#endif
++  // ---------------- compute waves
++  const int grow = nb * (G1NW * 16) + w * 16;          // gate row base (within expert)
++  // pre-shuffled w1: [e][nb][w][kb][i=gate lo,gate hi,up lo,up hi][lane][16B] -> 4 KB contiguous per (wave, kb)
++  // step-major w1: [kb][e][rowgroup 96][4 KB]: at a given kb all waves of the grid read one contiguous 6 MB window
++  const uint8_t* wp = a.w1 + ((size_t)e * (INTER / 16) + nb * G1NW + w) * 4096 + lane * 16;
++  constexpr size_t KBS = (size_t)NLOC * (INTER / 16) * 4096;
++  l2 Ar[G1D][4];
++#if FW_OOB
++  const __amdgpu_buffer_rsrc_t wrs = mk_rs(a.w1);
++  const int wo = (int)(wp - a.w1);
++  auto issue = [&](int slot, int kb) __attribute__((always_inline)) {
++    const int o = kb < 32 ? wo + kb * (int)KBS : OOB_OFF;
++#pragma unroll
++    for (int q = 0; q < 4; q++)
++      Ar[slot][q] = __builtin_bit_cast(l2, __builtin_amdgcn_raw_buffer_load_b128(wrs, o + q * 1024, 0, FW_WNT ? 2 : 0));
++  };
++#define G1WKB(k) (k)
++#else
++#define G1WKB(k) min(k, 31)
++  auto issue = [&](int slot, int kb) __attribute__((always_inline)) {
++    Ar[slot][0] = WLD((const l2*)(wp + kb * KBS));
++    Ar[slot][1] = WLD((const l2*)(wp + kb * KBS + 1024));
++    Ar[slot][2] = WLD((const l2*)(wp + kb * KBS + 2048));
++    Ar[slot][3] = WLD((const l2*)(wp + kb * KBS + 3072));
++  };
++#endif
++  f4 tg[NT], tu[NT];
++#pragma unroll
++  for (int t = 0; t < NT; t++) { tg[t] = f4{0, 0, 0, 0}; tu[t] = f4{0, 0, 0, 0}; }
++#pragma unroll
++  for (int s = 0; s < G1D; s++) issue(s, s);
++  __syncthreads();
++#pragma unroll 1
++  for (int kb0 = 0; kb0 < 32; kb0 += G1D) {
++#pragma unroll
++    for (int j = 0; j < G1D; j++) {
++      const int kb = kb0 + j;
++      const float wsg = sWs[(w << 6) + kb], wsu = sWs[(w << 6) + 32 + kb];
++      const uint8_t* b = sB + (kb & 1) * SB_BYTES;
++      const float* ss = sS + (kb & 1) * 128;
++#pragma unroll
++      for (int t = 0; t < NT; t++) {
++        const uint8_t* bp = b + (t * 16 + (lane & 15)) * BSTR + (lane >> 4) * 32;
++        l2 b0 = *(const l2*)bp, b1 = *(const l2*)(bp + 16);
++        f4 z = {0, 0, 0, 0};
++        f4 pg = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][0].x, b0.x, z, 0, 0, 0);
++        f4 pu = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][2].x, b0.x, z, 0, 0, 0);
++        pg = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][0].y, b0.y, pg, 0, 0, 0);
++        pu = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][2].y, b0.y, pu, 0, 0, 0);
++        pg = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][1].x, b1.x, pg, 0, 0, 0);
++        pu = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][3].x, b1.x, pu, 0, 0, 0);
++        pg = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][1].y, b1.y, pg, 0, 0, 0);
++        pu = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(Ar[j][3].y, b1.y, pu, 0, 0, 0);
++        const float sa = ss[t * 16 + (lane & 15)];
++        tg[t] += pg * (sa * wsg);
++        tu[t] += pu * (sa * wsu);
++        asm volatile("" : "+v"(tg[t]), "+v"(tu[t]));
++      }
++      issue(j, G1WKB(kb + G1D));
++      __syncthreads();
++    }
++  }
++#if FW_G2F8
++  // epilogue: silu(gate) * up -> fp8 inter with one scale per (token, this WG's 96 cols) = amax / 240
++  {
++    float hv[NT][4];
++#pragma unroll
++    for (int t = 0; t < NT; t++) {
++      float m = 0.f;
++#pragma unroll
++      for (int r = 0; r < 4; r++) {
++        const float g = tg[t][r], u = tu[t][r];
++        hv[t][r] = g / (1.f + __expf(-g)) * u;
++        m = fmaxf(m, fabsf(hv[t][r]));
++      }
++      m = fmaxf(m, __shfl_xor(m, 16));
++      m = fmaxf(m, __shfl_xor(m, 32));
++      if (lane < 16) sAm[w * PASS + t * 16 + lane] = m;
++    }
++    __syncthreads();
++#pragma unroll
++    for (int t = 0; t < NT; t++) {
++      const int tl = t * 16 + (lane & 15), pos = p0 + tl;
++      float m = 0.f;
++#pragma unroll
++      for (int i = 0; i < G1NW; i++) m = fmaxf(m, sAm[i * PASS + tl]);
++      const float sc = m > 0.f ? m * (1.f / 240.f) : 1.f, inv = 1.f / sc;
++      if (pos < p0 + np) {
++        int wd = __builtin_amdgcn_cvt_pk_fp8_f32(hv[t][0] * inv, hv[t][1] * inv, 0, false);
++        wd = __builtin_amdgcn_cvt_pk_fp8_f32(hv[t][2] * inv, hv[t][3] * inv, wd, true);
++        uint8_t* rb = (uint8_t*)a.inter + ((size_t)e * a.cap + pos) * IROWB;
++        int* ip = (int*)(rb + grow + (lane >> 4) * 4);
++        if constexpr (COH) st_coh(ip, wd); else *ip = wd;
++        if (w == 0 && lane < 16) {
++          float* sp = (float*)(rb + INTER) + nb;
++          if constexpr (COH) st_coh(sp, sc); else *sp = sc;
++        }
++      }
++    }
++  }
++#else
++  // epilogue: silu(gate) * up -> bf16 inter[e*cap + pos][grow + (lane>>4)*4 + r]
++#pragma unroll
++  for (int t = 0; t < NT; t++) {
++    const int pos = p0 + t * 16 + (lane & 15);
++    if (pos < p0 + np) {
++      unsigned short h[4];
++#pragma unroll
++      for (int r = 0; r < 4; r++) {
++        const float g = tg[t][r], u = tu[t][r];
++        h[r] = f2bf(g / (1.f + __expf(-g)) * u);
++      }
++      uint2 v;
++      v.x = (unsigned)h[0] | ((unsigned)h[1] << 16);
++      v.y = (unsigned)h[2] | ((unsigned)h[3] << 16);
++      unsigned short* ip = a.inter + ((size_t)e * a.cap + pos) * INTER + grow + (lane >> 4) * 4;
++      if constexpr (COH) st_coh((unsigned long long*)ip, (unsigned long long)v.x | ((unsigned long long)v.y << 32));
++      else *(uint2*)ip = v;
++    }
++  }
++#endif
++}
++
++// Deterministic list of the received tokens routed to global expert gid (ascending token order); NTHR threads.
++template <int THR, bool COH = false>
++__device__ __forceinline__ int build_list5(int gid, const int* ids, const float* wts, int n, short* sTok,
++                                           int* gTok, float* gW, int* sWave) {
++  // all id loads issued up front (recv ids live in uncached symmetric memory: one round trip, not NB)
++  constexpr int NB = (MAXCAP + THR - 1) / THR;
++  const int tid = threadIdx.x, lane = tid & 63, wv = tid >> 6;
++  int4 i0[NB], i1[NB];
++#pragma unroll
++  for (int k = 0; k < NB; k++) {
++    const int t = k * THR + tid;
++    if (t < n) {
++      const int4* ip = (const int4*)(ids + (size_t)t * 8);
++      i0[k] = ip[0]; i1[k] = ip[1];
++    } else {
++      i0[k] = int4{-1, -1, -1, -1}; i1[k] = int4{-1, -1, -1, -1};
++    }
++  }
++  int jj[NB];
++#pragma unroll
++  for (int k = 0; k < NB; k++) {
++    int j = -1;
++    j = (i0[k].x == gid) ? 0 : j; j = (i0[k].y == gid) ? 1 : j; j = (i0[k].z == gid) ? 2 : j; j = (i0[k].w == gid) ? 3 : j;
++    j = (i1[k].x == gid) ? 4 : j; j = (i1[k].y == gid) ? 5 : j; j = (i1[k].z == gid) ? 6 : j; j = (i1[k].w == gid) ? 7 : j;
++    jj[k] = j;
++  }
++  float ww[NB];
++  if (gW) {
++#pragma unroll
++    for (int k = 0; k < NB; k++) ww[k] = jj[k] >= 0 ? wts[(size_t)(k * THR + tid) * 8 + jj[k]] : 0.f;
++  }
++  int cnt = 0;
++#pragma unroll
++  for (int k = 0; k < NB; k++) {
++    if (k * THR >= n) break;
++    const int t = k * THR + tid;
++    const int f = jj[k] >= 0;
++    unsigned long long m = __ballot(f);
++    int pre = __popcll(m & ((1ull << lane) - 1ull));
++    if (lane == 0) sWave[wv] = __popcll(m);
++    __syncthreads();
++    int off = cnt, tot = 0;
++    for (int i = 0; i < THR / 64; i++) { if (i < wv) off += sWave[i]; tot += sWave[i]; }
++    if (f) {
++      sTok[off + pre] = (short)t;
++      if (gW) {
++#if FW_SLOT
++        const int base = gid & ~(NLOC - 1);
++        const int jk = jj[k];
++        int sl = 0;
++        sl += (0 < jk) & ((unsigned)(i0[k].x - base) < NLOC); sl += (1 < jk) & ((unsigned)(i0[k].y - base) < NLOC);
++        sl += (2 < jk) & ((unsigned)(i0[k].z - base) < NLOC); sl += (3 < jk) & ((unsigned)(i0[k].w - base) < NLOC);
++        sl += (4 < jk) & ((unsigned)(i1[k].x - base) < NLOC); sl += (5 < jk) & ((unsigned)(i1[k].y - base) < NLOC);
++        sl += (6 < jk) & ((unsigned)(i1[k].z - base) < NLOC);
++        const int tv = t | (sl << SLOT_SH);
++#elif FW_SS
++        // flag rows whose token has exactly one local expert: fw_g2 may then plain-store (no other adder)
++        const int base = gid & ~(NLOC - 1);
++        int nl = 0;
++        nl += (unsigned)(i0[k].x - base) < NLOC; nl += (unsigned)(i0[k].y - base) < NLOC;
++        nl += (unsigned)(i0[k].z - base) < NLOC; nl += (unsigned)(i0[k].w - base) < NLOC;
++        nl += (unsigned)(i1[k].x - base) < NLOC; nl += (unsigned)(i1[k].y - base) < NLOC;
++        nl += (unsigned)(i1[k].z - base) < NLOC; nl += (unsigned)(i1[k].w - base) < NLOC;
++        const int tv = t | (nl == 1 ? SS_FLAG : 0);
++#else
++        const int tv = t;
++#endif
++        if constexpr (COH) { st_coh(gTok + off + pre, tv); st_coh(gW + off + pre, ww[k]); }
++        else { gTok[off + pre] = tv; gW[off + pre] = ww[k]; }
++      }
++    }
++    cnt += tot;
++    __syncthreads();
++  }
++  return cnt;
++}
++
++#ifndef G1MINB
++#define G1MINB 1
++#endif
++template <bool COH>
++__device__ __forceinline__ void g1_body(const G1Args& a, int nb, int e, short* sTok, int* sWave, uint8_t* sB, float* sS,
++                                        float* sWs, int* ctl, float* sAm = nullptr) {
++  const int tid = threadIdx.x;
++  const int n = *a.total;
++  if (tid < G1NW * 64) {  // per compute wave: gate scales [32] | up scales [32]
++    const int ww = tid >> 6, k = tid & 31, up = (tid >> 5) & 1;
++    const int row = (up ? INTER : 0) + nb * (G1NW * 16) + ww * 16;
++    sWs[tid] = a.w1s[(size_t)e * 24 * 32 + (row >> 7) * 32 + k];
++  }
++  // zero y rows [0, n) (combine reads them after fw_g2's atomics); skipped when the combine re-zeroes them
++  if (!COH && a.zero_y) {
++    const int bid = e * (INTER / (G1NW * 16)) + nb, nbk = (INTER / (G1NW * 16)) * NLOC;
++    for (int r = bid; r < n; r += nbk) {
++      uint4 z = {0, 0, 0, 0};
++      uint4* p = (uint4*)(a.y + (size_t)r * HID);
++      for (int i = tid; i < HID / 8; i += G1THR) p[i] = z;
++    }
++  }
++  const bool writer = (nb == 0);
++  const int R = build_list5<G1THR, COH>(a.rank * NLOC + e, a.ids, a.wts, n, sTok, a.lst_tok + (size_t)e * a.cap,
++                            writer ? a.lst_w + (size_t)e * a.cap : nullptr, sWave);
++  if (writer && tid == 0) { if constexpr (COH) st_coh(a.cnt + e, R); else a.cnt[e] = R; }
++  if constexpr (COH) {
++    if (writer) {   // the expert's list + count are visible before any g2 WG of this expert reads them
++      asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
++      __syncthreads();
++      if (tid == 0) st_coh(ctl + CT_LIST + e, 1);
++    }
++  }
++  for (int p0 = 0; p0 < R; p0 += PASS) {
++    const int np = min(PASS, R - p0);
++    const int nt = (np + 15) >> 4;
++    switch (nt) {
++      case 1: g1_pass<1, COH>(a, e, nb, p0, np, sTok, sB, sS, sWs, sAm); break;
++      case 2: g1_pass<2, COH>(a, e, nb, p0, np, sTok, sB, sS, sWs, sAm); break;
++      case 3: g1_pass<3, COH>(a, e, nb, p0, np, sTok, sB, sS, sWs, sAm); break;
++      case 4: g1_pass<4, COH>(a, e, nb, p0, np, sTok, sB, sS, sWs, sAm); break;
++      case 5: g1_pass<5, COH>(a, e, nb, p0, np, sTok, sB, sS, sWs, sAm); break;
++      default: g1_pass<6, COH>(a, e, nb, p0, np, sTok, sB, sS, sWs, sAm); break;
++    }
++    __syncthreads();
++  }
++  if constexpr (COH) {
++    // publish: every wave's write-through stores acknowledged, then one relaxed system atomic per WG
++    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
++    __syncthreads();
++    if (tid == 0) {
++      st_coh(ctl + CT_FLAG + e * 16 + nb, 1);
++      const int old = __hip_atomic_fetch_add(ctl + CT_DONE + e, 1, __ATOMIC_RELAXED, SYS);
++      if (old == G12_QAT) {   // the expert enters the g2 queue when its (G12_QAT+1)-th g1 tile is done
++        const int q = __hip_atomic_fetch_add(ctl + CT_QN, 1, __ATOMIC_RELAXED, SYS);
++        st_coh(ctl + CT_Q + q, e);
++      }
++    }
++  }
++}
++
++__global__ void __launch_bounds__(G1THR, G1MINB) fw_g1(G1Args a) {
++  __shared__ short sTok[MAXCAP];
++  __shared__ int sWave[8];
++  __shared__ __attribute__((aligned(16))) uint8_t sB[2 * SB_BYTES];
++  __shared__ float sS[2 * 128];
++  __shared__ float sWs[G1NW * 64];
++  __shared__ float sAm[G1NW * PASS];
++  g1_body<false>(a, blockIdx.x, blockIdx.y, sTok, sWave, sB, sS, sWs, nullptr, sAm);
++}
++
++// ------------------------------------------------------------------------------------------------ GEMM2
++struct G2Args {
++  const unsigned short* inter; const int* lst_tok; const float* lst_w; const int* cnt;
++  const uint8_t* w2; const float* w2s; unsigned short* y; int cap; const int* ctl;
++};
++
++__device__ __forceinline__ s4 cvt4(unsigned int wd) {
++  fl2 lo = __builtin_amdgcn_cvt_pk_f32_fp8((int)wd, false);
++  fl2 hi = __builtin_amdgcn_cvt_pk_f32_fp8((int)wd, true);
++  unsigned int p0 = __builtin_amdgcn_perm(__float_as_uint(lo.y), __float_as_uint(lo.x), 0x07060302u);
++  unsigned int p1 = __builtin_amdgcn_perm(__float_as_uint(hi.y), __float_as_uint(hi.x), 0x07060302u);
++  s4 r;
++  r.x = (short)(p0 & 0xffff); r.y = (short)(p0 >> 16); r.z = (short)(p1 & 0xffff); r.w = (short)(p1 >> 16);
++  return r;
++}
++
++template <int NT, bool COH = false>
++__device__ void g2_pass(const G2Args& a, int e, int nb, int p0, int np, const int* sTok, const float* sW,
++                        uint8_t* sB, const float* sWs) {
++  const int tid = threadIdx.x, lane = tid & 63, w = tid >> 6;
++  constexpr int NS = INTER / 64;  // 24 steps of 64
++  if (w == 4) {
++#if FW_G2F8
++    constexpr int NC = NT;   // 64 fp8 bytes per row per step = 4 x 16 B; + 2 f32 act scales per row
++#else
++    constexpr int NC = NT * 2;
++#endif
++    const unsigned short* ib = a.inter + ((size_t)e * a.cap + p0) * INTER;
++    constexpr int LD = (NT <= 3) ? 4 : 2;
++    uint4 Bq[LD][NC];
++#if FW_G2F8
++    float Sq[LD][2][2];
++    const uint8_t* ibb = (const uint8_t*)a.inter + ((size_t)e * a.cap + p0) * IROWB;
++    auto ld = [&](int sl, int st) __attribute__((always_inline)) {
++      const int b0 = (2 * st) / 3;
++#pragma unroll
++      for (int i = 0; i < NC; i++) {
++        const int c = lane + 64 * i, row = c >> 2, part = c & 3;
++#if FW_OOB && G2OOB
++        const int off = (COH && (row >= np || st >= NS)) ? OOB_OFF : min(row, np - 1) * IROWB + min(st, NS - 1) * 64 + part * 16;
++#else
++        const int off = min(row, np - 1) * IROWB + st * 64 + part * 16;
++#endif
++        if constexpr (COH) {
++          const __amdgpu_buffer_rsrc_t rs = mk_rs(ibb);
++          uint4 v = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 17));
++          Bq[sl][i] = v;
++        } else {
++          uint4 v = *(const uint4*)(ibb + off);
++          Bq[sl][i] = v;
++        }
++      }
++#pragma unroll
++      for (int k = 0; k < 2; k++) {
++#if FW_OOB && G2OOB
++        const int off = (COH && (lane + 64 * k >= np || st >= NS)) ? OOB_OFF : min(lane + 64 * k, np - 1) * IROWB + INTER + min(b0, 15) * 4;
++#else
++        const int off = min(lane + 64 * k, np - 1) * IROWB + INTER + b0 * 4;
++#endif
++        if constexpr (COH) {
++          const __amdgpu_buffer_rsrc_t rs = mk_rs(ibb);
++          fl2 v = __builtin_bit_cast(fl2, __builtin_amdgcn_raw_buffer_load_b64(rs, off, 0, 17));
++          Sq[sl][k][0] = v.x; Sq[sl][k][1] = v.y;
++        } else {
++          fl2 v = *(const fl2*)(ibb + off);
++          Sq[sl][k][0] = v.x; Sq[sl][k][1] = v.y;
++        }
++      }
++    };
++#else
++    auto ld = [&](int sl, int st) __attribute__((always_inline)) {
++#pragma unroll
++      for (int i = 0; i < NC; i++) {
++        const int c = lane + 64 * i, row = c >> 3, part = c & 7;
++        if constexpr (COH) {
++          // inter was written by other WGs of this launch (write-through): system-coherent loads
++          const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void*)a.inter, 0, 0x7fffffff, 0x00020000);
++          const int off = (int)((((size_t)e * a.cap + p0 + min(row, np - 1)) * INTER + st * 64 + part * 8) * 2);
++          uint4 v = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 17));
++          Bq[sl][i] = v;
++        } else {
++          uint4 v = *(const uint4*)(ib + (size_t)min(row, np - 1) * INTER + st * 64 + part * 8);
++          Bq[sl][i] = v;
++        }
++      }
++    };
++#endif
++    unsigned rmask = COH ? 0u : 0xffffu;   // g1 tiles (96 inter cols each) known to be complete
++    auto need = [&](int st) __attribute__((always_inline)) {
++      if constexpr (COH) {
++        const unsigned want = (2u << ((st * 64 + 63) / 96)) - 1u;
++        while ((rmask & want) != want) {
++          const int f = lane < 16 ? ld_coh(a.ctl + CT_FLAG + e * 16 + lane) : 0;
++          rmask = (unsigned)__ballot(f != 0) & 0xffffu;
++          if ((rmask & want) != want) __builtin_amdgcn_s_sleep(FW_NSLP);
++        }
++      }
++    };
++    auto stl = [&](int sl, int buf) __attribute__((always_inline)) {
++      uint8_t* b = sB + buf * SB_BYTES;
++#if FW_G2F8
++#pragma unroll
++      for (int i = 0; i < NC; i++) {
++        const int c = lane + 64 * i, row = c >> 2, part = c & 3;
++#if G2BL && G2RSC
++        const uint4 v = Bq[sl][i];   // k part*16 .. +16 = chunk part/2, g pieces (part&1)*2 + {0,1}
++        uint8_t* rb = b + row * BSTR + (part & 1) * 32 + (part >> 1) * 8;
++        *(uint2*)rb = uint2{v.x, v.y};
++        *(uint2*)(rb + 16) = uint2{v.z, v.w};
++#else
++        *(uint4*)(b + row * BSTR + part * 16) = Bq[sl][i];
++#endif
++      }
++      *(fl2*)(b + lane * BSTR + 64) = fl2{Sq[sl][0][0], Sq[sl][0][1]};
++      if (lane + 64 < PASS) *(fl2*)(b + (lane + 64) * BSTR + 64) = fl2{Sq[sl][1][0], Sq[sl][1][1]};
++#else
++#pragma unroll
++      for (int i = 0; i < NC; i++) {
++        const int c = lane + 64 * i, row = c >> 3, part = c & 7;
++        *(uint4*)(b + row * BSTR + part * 16) = Bq[sl][i];
++      }
++#endif
++    };
++    need(LD);
++#pragma unroll
++    for (int q = 0; q < LD; q++) ld(q, q);
++    stl(0, 0);
++    ld(0, LD);
++    __syncthreads();
++#if FW_OOB && G2OOB
++#define G2LKB(k) (COH ? (k) : min(k, NS - 1))
++#else
++#define G2LKB(k) min(k, NS - 1)
++#endif
++#define G2LSTEP(J) { const int st = st0 + J; if (st + 1 < NS) stl(((J) + 1) % LD, (st + 1) & 1); \
++        need(min(st + 1 + LD, NS - 1)); ld(((J) + 1) % LD, G2LKB(st + 1 + LD)); __syncthreads(); }
++#pragma unroll 1
++    for (int st0 = 0; st0 < NS; st0 += LD) {
++      if constexpr (LD == 4) { G2LSTEP(0) G2LSTEP(1) G2LSTEP(2) G2LSTEP(3) }
++      else if constexpr (LD == 3) { G2LSTEP(0) G2LSTEP(1) G2LSTEP(2) }
++      else { G2LSTEP(0) G2LSTEP(1) }
++    }
++    return;
++  }
++#if G2PF > 0
++  if (w == 5) {
++    constexpr size_t STS = (size_t)NLOC * 64 * 4096;
++    const uint8_t* pb = a.w2 + ((size_t)e * 64 + nb * 4) * 4096 + lane * 128;
++    int r[G2PF][2];
++    int acc = 0;
++    auto pf = [&](int slot, int st) __attribute__((always_inline)) {
++      const uint8_t* q = pb + (size_t)st * STS;
++      r[slot][0] = *(const int*)q; r[slot][1] = *(const int*)(q + 8192);
++    };
++#pragma unroll
++    for (int q = 0; q < G2PF; q++) pf(q, min(G2D + q, NS - 1));
++    __syncthreads();
++#pragma unroll 1
++    for (int st0 = 0; st0 < NS; st0 += G2PF) {
++#pragma unroll
++      for (int j = 0; j < G2PF; j++) {
++        const int st = st0 + j;
++        if (st < NS) {
++          acc ^= r[j][0] ^ r[j][1];
++          pf(j, min(st + G2D + G2PF, NS - 1));
++          __syncthreads();
++        }
++      }
++    }
++#pragma unroll
++    for (int j = 0; j < G2PF; j++) acc ^= r[j][0] ^ r[j][1];
++    if (acc == 0x7f3a5c1d) sB[lane] = 0;
++    return;
++  }
++#endif
++  const int n0 = nb * 256 + w * 64;   // four 16-row subtiles: n0 + 16*sub
++  // pre-shuffled w2: [e][g=128 groups of 32 rows][st][sub][lane][16B]; this wave owns groups 2g', 2g'+1
++  // step-major w2: [st][e][group pair 64][2 groups x 2 KB]
++  const uint8_t* wa = a.w2 + ((size_t)e * 64 + nb * 4 + w) * 4096 + lane * 16;
++  constexpr size_t STS = (size_t)NLOC * 64 * 4096;
++  uint4 Ar[G2D][4];
++#if FW_OOB
++  const __amdgpu_buffer_rsrc_t wrs = mk_rs(a.w2);
++  const int wo = (int)(wa - a.w2);
++  auto issue = [&](int slot, int st) __attribute__((always_inline)) {
++    const int o = st < NS ? wo + st * (int)STS : OOB_OFF;
++#pragma unroll
++    for (int q = 0; q < 4; q++)
++      Ar[slot][q] = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(wrs, o + q * 1024, 0, FW_WNT ? 2 : 0));
++  };
++#define G2WKB(k) (k)
++#else
++#define G2WKB(k) min(k, NS - 1)
++  auto issue = [&](int slot, int st) __attribute__((always_inline)) {
++    Ar[slot][0] = WLD((const uint4*)(wa + st * STS));
++    Ar[slot][1] = WLD((const uint4*)(wa + st * STS + 1024));
++    Ar[slot][2] = WLD((const uint4*)(wa + st * STS + 2048));
++    Ar[slot][3] = WLD((const uint4*)(wa + st * STS + 3072));
++  };
++#endif
++  f4 acc[NT][4];
++  float Sc[NT];   // G2RSC: scale of the current segment for this lane's token, per token tile
++#pragma unroll
++  for (int t = 0; t < NT; t++)
++#pragma unroll
++    for (int q = 0; q < 4; q++) acc[t][q] = f4{0, 0, 0, 0};
++#pragma unroll
++  for (int s = 0; s < G2D; s++) issue(s, s);
++  __syncthreads();
++  const float* wsw = sWs + (w >> 1) * 12;
++#pragma unroll 1
++  for (int st0 = 0; st0 < NS; st0 += G2D) {
++#pragma unroll
++    for (int j = 0; j < G2D; j++) {
++      const int st = st0 + j;
++      const float ws = wsw[st >> 1];
++      const uint8_t* b = sB + (st & 1) * SB_BYTES;
++      uint4 Ac[4] = {Ar[j][0], Ar[j][1], Ar[j][2], Ar[j][3]};
++      issue(j, G2WKB(st + G2D));
++#if FW_G2F8
++      // chunk c (32 K) of this 64-col step: A = components {x,y} (c=0) / {z,w} (c=1) of each subtile's 16 B; the fp8
++      // w2 shuffle (fw_build.shuffle_w2, FW_G2F8) puts true k = c*32 + g*8 + i there, B = fp8 row bytes c*32 + g*8 .. +8
++      const int b0 = (2 * st) / 3;
++#if G2RSC
++      // segment starts: chunk 2st when st is even (new w2 128-k block) or st % 3 == 0 (new inter 96-col block),
++      // chunk 2st+1 when st % 3 == 1 (its inter block is b0 + 1); st = 0 opens the first segment
++      const bool bd0 = (st & 1) == 0 || st % 3 == 0, bd1 = st % 3 == 1;
++#pragma unroll
++      for (int t = 0; t < NT; t++) {
++        const uint8_t* rp = b + (t * 16 + (lane & 15)) * BSTR;
++        const int g8 = (lane >> 4) * 8;
++        const fl2 sa2 = *(const fl2*)(rp + 64);
++#if G2BL
++        const l2 bb = *(const l2*)(rp + (lane >> 4) * 16);
++        const long bl0 = bb.x, bl1 = bb.y;
++#else
++        const long bl0 = *(const long*)(rp + g8), bl1 = *(const long*)(rp + 32 + g8);
++#endif
++        if (bd0) {
++          const float sn = sa2.x * ws;
++          if (st > 0) {
++            const float r = __fdividef(Sc[t], sn);
++#pragma unroll
++            for (int q = 0; q < 4; q++) acc[t][q] *= r;
++          }
++          Sc[t] = sn;
++        }
++#pragma unroll
++        for (int q = 0; q < 4; q++) {
++          const long a0 = (long)((unsigned long long)Ac[q].x | ((unsigned long long)Ac[q].y << 32));
++          acc[t][q] = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(a0, bl0, acc[t][q], 0, 0, 0);
++        }
++        if (bd1) {
++          const float sn = sa2.y * ws;
++          const float r = __fdividef(Sc[t], sn);
++#pragma unroll
++          for (int q = 0; q < 4; q++) acc[t][q] *= r;
++          Sc[t] = sn;
++        }
++#pragma unroll
++        for (int q = 0; q < 4; q++) {
++          const long a1 = (long)((unsigned long long)Ac[q].z | ((unsigned long long)Ac[q].w << 32));
++          acc[t][q] = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(a1, bl1, acc[t][q], 0, 0, 0);
++        }
++      }
++#else
++#pragma unroll
++      for (int t = 0; t < NT; t++) {
++        const uint8_t* rp = b + (t * 16 + (lane & 15)) * BSTR;
++        const int g8 = (lane >> 4) * 8;
++        const fl2 sa2 = *(const fl2*)(rp + 64);
++#pragma unroll
++        for (int c = 0; c < 2; c++) {
++          const long bl = *(const long*)(rp + c * 32 + g8);
++          const float sc = (((2 * st + c) / 3 == b0) ? sa2.x : sa2.y) * ws;
++#pragma unroll
++          for (int q = 0; q < 4; q++) {
++            const unsigned ax = c ? Ac[q].z : Ac[q].x, ay = c ? Ac[q].w : Ac[q].y;
++            const long al = (long)((unsigned long long)ax | ((unsigned long long)ay << 32));
++            f4 z = {0, 0, 0, 0};
++            f4 r = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(al, bl, z, 0, 0, 0);
++            acc[t][q] += r * sc;
++            asm volatile("" : "+v"(acc[t][q]));
++          }
++        }
++      }
++#endif
++#else
++#pragma unroll
++      for (int h = 0; h < 2; h++) {
++        s4 A[2][4];
++#pragma unroll
++        for (int qq = 0; qq < 2; qq++) {
++          const uint4 v = Ac[2 * h + qq];
++          A[qq][0] = cvt4(v.x); A[qq][1] = cvt4(v.y); A[qq][2] = cvt4(v.z); A[qq][3] = cvt4(v.w);
++        }
++#pragma unroll
++        for (int t = 0; t < NT; t++) {
++          const uint8_t* bp = b + (t * 16 + (lane & 15)) * BSTR + (lane >> 4) * 32;
++          const s4* bv = (const s4*)bp;
++          s4 bb[4] = {bv[0], bv[1], bv[2], bv[3]};
++#pragma unroll
++          for (int qq = 0; qq < 2; qq++) {
++            f4 z = {0, 0, 0, 0};
++            f4 r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(A[qq][0], bb[0], z, 0, 0, 0);
++            r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(A[qq][1], bb[1], r, 0, 0, 0);
++            r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(A[qq][2], bb[2], r, 0, 0, 0);
++            r = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(A[qq][3], bb[3], r, 0, 0, 0);
++            acc[t][2 * h + qq] += r * ws;
++            asm volatile("" : "+v"(acc[t][2 * h + qq]));
++          }
++        }
++      }
++#endif
++      __syncthreads();
++    }
++  }
++#pragma unroll
++  for (int t = 0; t < NT; t++) {
++    const int pl = t * 16 + (lane & 15);
++    if (pl < np) {
++      const int tokf = sTok[p0 + pl];
++#if FW_SLOT
++      const int tok = (tokf & ((1 << SLOT_SH) - 1)) + (tokf >> SLOT_SH) * a.cap;
++#else
++      const int tok = tokf & (SS_FLAG - 1);
++#endif
++      const float wt = sW[p0 + pl];
++      unsigned short* yp = a.y + (size_t)tok * HID + n0 + (lane >> 4) * 4;
++#if FW_SLOT || FW_SS
++      if (FW_SLOT || (tokf & SS_FLAG)) {
++#pragma unroll
++        for (int q = 0; q < 4; q++) {
++          f4 v = acc[t][q] * ((FW_G2F8 && G2RSC) ? wt * Sc[t] : wt);
++          bf2 h0, h1;
++          h0.x = (__bf16)v[0]; h0.y = (__bf16)v[1]; h1.x = (__bf16)v[2]; h1.y = (__bf16)v[3];
++          uint2 u;
++          u.x = *(unsigned*)&h0; u.y = *(unsigned*)&h1;
++          *(uint2*)(yp + q * 16) = u;
++        }
++        continue;
++      }
++#endif
++#pragma unroll
++      for (int q = 0; q < 4; q++) {
++        f4 v = acc[t][q] * ((FW_G2F8 && G2RSC) ? wt * Sc[t] : wt);
++        bf2 h0, h1;
++        h0.x = (__bf16)v[0]; h0.y = (__bf16)v[1]; h1.x = (__bf16)v[2]; h1.y = (__bf16)v[3];
++        // sub q: rows n0 + 16q (group 2g' + q/2, sub q%2)
++        __builtin_amdgcn_global_atomic_fadd_v2bf16((__attribute__((address_space(1))) bf2*)(yp + q * 16), h0);
++        __builtin_amdgcn_global_atomic_fadd_v2bf16((__attribute__((address_space(1))) bf2*)(yp + q * 16 + 2), h1);
++      }
++    }
++  }
++}
++
++template <bool COH>
++__device__ __forceinline__ void g2_body(const G2Args& a, int nb, int e, int* sTok, float* sW, uint8_t* sB, float* sWs) {
++  const int tid = threadIdx.x;
++  const int R = COH ? ld_coh(a.cnt + e) : a.cnt[e];
++  if (tid < 24) sWs[tid] = a.w2s[(size_t)e * 32 * 12 + nb * 24 + tid];
++  for (int i = tid; i < R; i += NTHR) {
++    if constexpr (COH) {
++      sTok[i] = ld_coh(a.lst_tok + (size_t)e * a.cap + i);
++      sW[i] = ld_coh(a.lst_w + (size_t)e * a.cap + i);
++    } else {
++      sTok[i] = a.lst_tok[(size_t)e * a.cap + i];
++      sW[i] = a.lst_w[(size_t)e * a.cap + i];
++    }
++  }
++#if !FW_G2NB
++  __syncthreads();   // (with FW_G2NB the pass's own barriers order the fill before the epilogue reads)
++#endif
++  for (int p0 = 0; p0 < R; p0 += PASS) {
++    const int np = min(PASS, R - p0);
++    const int nt = (np + 15) >> 4;
++    switch (nt) {
++      case 1: g2_pass<1, COH>(a, e, nb, p0, np, sTok, sW, sB, sWs); break;
++      case 2: g2_pass<2, COH>(a, e, nb, p0, np, sTok, sW, sB, sWs); break;
++      case 3: g2_pass<3, COH>(a, e, nb, p0, np, sTok, sW, sB, sWs); break;
++      case 4: g2_pass<4, COH>(a, e, nb, p0, np, sTok, sW, sB, sWs); break;
++      case 5: g2_pass<5, COH>(a, e, nb, p0, np, sTok, sW, sB, sWs); break;
++      default: g2_pass<6, COH>(a, e, nb, p0, np, sTok, sW, sB, sWs); break;
++    }
++    __syncthreads();
++  }
++}
++
++__global__ void __launch_bounds__(NTHR, 1) fw_g2(G2Args a) {
++  __shared__ int sTok[MAXCAP];
++  __shared__ float sW[MAXCAP];
++  __shared__ __attribute__((aligned(16))) uint8_t sB[2 * SB_BYTES];
++  __shared__ float sWs[24];
++  g2_body<false>(a, blockIdx.x, blockIdx.y, sTok, sW, sB, sWs);
++}
++
++// g1 + g2 in one launch: blocks [0, NG1) = fw_g1 tiles; blocks [NG1, NG1 + NG2) take g2 tickets in the order the
++// experts' g1 tiles complete (ctl: done[16] | readyq[16] | tick | qn | fin; readyq = -1 when empty; the last g2 WG
++// resets ctl for the next call). Cross-WG data (inter, lst, cnt) moves via sc0 sc1 stores/loads, no fences.
++#define NG1 ((INTER / (G1NW * 16)) * NLOC)
++#define NG2 ((HID / 256) * NLOC)
++#define G12_LDS 36096
++__global__ void __launch_bounds__(G1THR, 1) fw_g12(G1Args a, G2Args b, int* ctl) {
++  __shared__ __attribute__((aligned(16))) uint8_t sm[G12_LDS];
++  const int bid = blockIdx.x, tid = threadIdx.x;
++  PROF(0, __builtin_amdgcn_s_memrealtime());
++  if (bid < NG1) {
++    constexpr int NBX = INTER / (G1NW * 16);
++    g1_body<true>(a, bid % NBX, bid / NBX, (short*)sm, (int*)(sm + 2048), sm + 2112, (float*)(sm + 2112 + 2 * SB_BYTES),
++                  (float*)(sm + 2112 + 2 * SB_BYTES + 1024), ctl, (float*)(sm + 2112 + 2 * SB_BYTES + 1024 + G1NW * 256));
++    PROF(2, __builtin_amdgcn_s_memrealtime()); PROF(3, bid / 16);
++    return;
++  }
++  if (tid >= NTHR) return;   // g2 uses 5 waves; exited waves leave the barrier count
++  int* sInfo = (int*)(sm + 8192 + 2 * SB_BYTES + 128);
++  if (tid == 0) {
++    const int t = __hip_atomic_fetch_add(ctl + CT_TICK, 1, __ATOMIC_RELAXED, SYS);
++    int e;
++    while ((e = ld_coh(ctl + CT_Q + (t >> 4))) < 0) __builtin_amdgcn_s_sleep(FW_TSLP);
++    while (ld_coh(ctl + CT_LIST + e) == 0) __builtin_amdgcn_s_sleep(FW_TSLP);
++    sInfo[0] = e; sInfo[1] = t & 15;
++  }
++  __syncthreads();
++  const int e = sInfo[0], nb = sInfo[1];
++  PROF(1, __builtin_amdgcn_s_memrealtime()); PROF(3, e);
++  g2_body<true>(b, nb, e, (int*)sm, (float*)(sm + 4096), sm + 8192, (float*)(sm + 8192 + 2 * SB_BYTES));
++  __syncthreads();
++  PROF(2, __builtin_amdgcn_s_memrealtime());
++  if (tid == 0) sInfo[2] = __hip_atomic_fetch_add(ctl + CT_FIN, 1, __ATOMIC_RELAXED, SYS);
++  __syncthreads();
++  if (sInfo[2] == NG2 - 1) {   // last g2 WG: reset ctl for the next call (kernel boundary orders it)
++    for (int i = tid; i < CT_N; i += NTHR) st_coh(ctl + i, (i >= CT_Q && i < CT_Q + 16) ? -1 : 0);
++  }
++}
++
++// ------------------------------------------------------------------------------------------------ host
++extern "C" int fw_moe_launch(const void* x, const void* xs, const void* ids, const void* wts, const void* total,
++                             const void* w1, const void* w1s, const void* w2, const void* w2s, void* inter,
++                             void* lst_tok, void* lst_w, void* cnt, void* y, int rank, int cap, int zero_y, const long long* push, void* stream) {
++  if (cap > MAXCAP) return -1;
++  hipStream_t s = (hipStream_t)stream;
++  G1Args a1{(const uint8_t*)x, (const float*)xs, (const int*)ids, (const float*)wts, (const int*)total,
++            (const uint8_t*)w1, (const float*)w1s, (unsigned short*)inter, (int*)lst_tok, (float*)lst_w,
++            (int*)cnt, (unsigned short*)y, rank, cap, zero_y};
++  G2Args a2{(const unsigned short*)inter, (const int*)lst_tok, (const float*)lst_w, (const int*)cnt,
++            (const uint8_t*)w2, (const float*)w2s, (unsigned short*)y, cap, (const int*)push};
++#if FW_G12
++  if (push == nullptr || zero_y) return -2;   // needs the ctl block; y must be zeroed outside (combine)
++  hipLaunchKernelGGL(fw_g12, dim3(NG1 + NG2), dim3(G1THR), 0, s, a1, a2, (int*)push);
++#else
++  hipLaunchKernelGGL(fw_g1, dim3(INTER / (G1NW * 16), NLOC), dim3(G1THR), 0, s, a1);
++  hipLaunchKernelGGL(fw_g2, dim3(HID / 256, NLOC), dim3(NTHR), 0, s, a2);
++#endif
++  return (int)hipGetLastError();
++}
++
+diff --git a/kernel_src/region.py b/kernel_src/region.py
+index ba0d099..b5d2fb4 100644
+--- a/kernel_src/region.py
++++ b/kernel_src/region.py
+@@ -20,9 +20,12 @@ ORIGINAL path below (sglang's ROCm route: mori EP dispatch/combine + aiter fused
+ topk_softmax, per-1x128 fp8 act quant, mori EpDispatchIntraNode, moe_sorting x2 (opus), partial_transpose (a1
+ scales), 1-stage ASM fmoe (GEMM1 + SiLU*up + GEMM2, fp8 blockscale), mori EpCombineIntraNode.
+ """
++import os
++
+ import torch
+ 
+ import aiter
++import fw_build
+ from aiter import ActivationType, QuantType, dtypes
+ from aiter.fused_moe import fused_moe, fused_topk
+ from aiter.ops.shuffle import shuffle_weight
+@@ -61,7 +64,89 @@ def _prep(ctx):
+     return p
+ 
+ 
++# FW_PATH=stock -> original aiter fused_moe chain (control); default "fw" -> weight-read-once custom MoE GEMMs.
++_PATH = os.environ.get("FW_PATH", "fw")
++# FW_EPX=1 (default): custom P2P exchange from the `exchange` lane (fused route+quant+dispatch, combine) instead of mori
++_EPX = os.environ.get("FW_EPX", "1") != "0"
++_FW = {}
++# FW_ZY=1 (default): the exchange combine re-zeroes the y rows it pushed (fw_g1 no longer zeroes y)
++_ZY = _EPX and os.environ.get("FW_ZY", "1") != "0"
++# FW_SLOT (fw_moe.hip, default 1): y has 8 slots per recv row (one per local expert of the token), plain stores, the
++# combine sums them; must match the -DFW_SLOT build define
++_SLOT = _EPX and "-DFW_SLOT=0" not in os.environ.get("FW_DEFS", "").replace(",", " ").split()
++# dead ends (round 2, patches under round_2/fused_whole/): MALL weight prefetch in dispatch (FW_PF), fw_g2-side
++# combine push (push_wip_full.diff), flat all-CU split-K GEMM grids (flat_deadend.diff)
++
++
++def _fw_bufs(ctx, cap):
++    key = (cap, ctx["n_local"])
++    b = _FW.get(key)
++    if b is None:
++        nl, inter, hid = ctx["n_local"], ctx["inter"], ctx["hidden"]
++        b = _FW[key] = dict(
++            inter=torch.empty(nl * cap, inter, dtype=torch.bfloat16, device="cuda"),
++            lst_tok=torch.zeros(nl * cap, dtype=torch.int32, device="cuda"),
++            lst_w=torch.zeros(nl * cap, dtype=torch.float32, device="cuda"),
++            cnt=torch.zeros(nl, dtype=torch.int32, device="cuda"),
++            y=torch.zeros((8 if _SLOT else 1) * cap, hid, dtype=torch.bfloat16, device="cuda"),
++            rc=torch.zeros(cap * 16, dtype=torch.int32, device="cuda"),
++            # fw_g12 (single-launch g1+g2, FW_DEFS=-DFW_G12=1) handoff block: flags/done/list = 0, ready queue = -1
++            ctl=torch.cat([torch.zeros(288, dtype=torch.int32), torch.full((16,), -1, dtype=torch.int32),
++                           torch.zeros(208, dtype=torch.int32)]).cuda())
++    return b
++
++
+ def region(ctx):
++    if _PATH == "stock":
++        return region_stock(ctx)
++    p = _prep_fw(ctx)
++    x, logits = ctx["x"], ctx["logits"]
++    m = x.shape[0]
++    if _EPX:
++        topk_w, topk_ids, recv_x, recv_w, recv_scale, recv_ids, recv_num = p["ex"].dispatch_fused(x, logits)
++    else:
++        topk_w, topk_ids = fused_topk(x, logits, ctx["topk"], True)
++        x_q, x_scale = p["quant"](x, quant_dtype=dtypes.fp8)
++        recv_x, recv_w, recv_scale, recv_ids, recv_num = p["op"].dispatch(x_q, topk_w, x_scale, topk_ids)
++    cap = recv_x.shape[0]
++    b = _fw_bufs(ctx, cap)
++    rc = fw_build.lib().fw_moe_launch(
++        recv_x.data_ptr(), recv_scale.data_ptr(), recv_ids.data_ptr(), recv_w.data_ptr(), recv_num.data_ptr(),
++        p["w1"].data_ptr(), ctx["w1_scale"].data_ptr(), p["w2"].data_ptr(), ctx["w2_scale"].data_ptr(),
++        b["inter"].data_ptr(), b["lst_tok"].data_ptr(), b["lst_w"].data_ptr(), b["cnt"].data_ptr(),
++        b["y"].data_ptr(), ctx["rank"], cap, 0 if _ZY else 1,
++        b["ctl"].data_ptr(), torch.cuda.current_stream().cuda_stream)
++    if rc != 0:
++        raise RuntimeError(f"fw_moe_launch failed: {rc}")
++    if _SLOT:
++        assert cap == 8 * 128
++        return p["ex"].combine(b["y"], topk_ids, slots=True)
++    if _EPX:
++        # exchange combine re-zeroes the y rows it consumed iff y is ex.y (fw_g1 then skips zeroing y)
++        if _ZY and getattr(p["ex"], "y", None) is not b["y"]:
++            p["ex"].y = b["y"]
++        return p["ex"].combine(b["y"], topk_ids)
++    out = p["op"].combine(b["y"], None, topk_ids)[0]
++    return out[:m]
++
++
++def _prep_fw(ctx):
++    p = ctx.get("_prep_fw")
++    if p is None:
++        for k in ("w1", "w1_scale", "w2", "w2_scale"):
++            assert ctx[k].is_contiguous()
++        p = ctx["_prep_fw"] = dict(quant=aiter.get_hip_quant(QuantType.per_1x128),
++                                   w1=fw_build.shuffle_w1(ctx["w1"]), w2=fw_build.shuffle_w2(ctx["w2"]))
++        if _EPX:
++            from ep_exchange import get_exchange
++            p["ex"] = get_exchange(ctx)
++        else:
++            p["op"] = _mori_op(ctx)
++        fw_build.lib()
++    return p
++
++
++def region_stock(ctx):
+     p = _prep(ctx)
+     x, logits = ctx["x"], ctx["logits"]
+     m = x.shape[0]

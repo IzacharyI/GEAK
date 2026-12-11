@@ -26,7 +26,7 @@ function sandbox(opts = {}) {
   const env = new Function('A', 'agentT', 'opts', `
     const MEGA = true, BUDGET = 12, WORKFLOW_DIR = '/wf', EVAL_DIR = '/e', CANONICAL = '/e/workspace', KERNEL_NAME_HINT = 'case';
     const COMMANDMENT = '/e/COMMANDMENT.md', TASK = 'task', BASELINE_PER_CASE = opts.base || [], STATE_DIR = '';
-    const DEADLINE_EPOCH = opts.deadline || 0;
+    const DEADLINE_EPOCH = opts.deadline || 0; const KERNEL_PATH_ORIG = opts.kpath || '';
     const USE_LEARNED_READ = !!A.learned, LEARNED_DIR = '/wf/knowledge/learned', KERNEL_KNOWLEDGE_DIR = A.pk || '';
     const EXPERIENCE_STORE = '/wf/scripts/experience_store.py', warm_start = {}, GFX = 'gfx942';
     const WARM_START_ON = !!A.ws, KB_ARTIFACTS_DIR = '/kb', KERNEL_NAME = 'case';
@@ -45,7 +45,7 @@ function sandbox(opts = {}) {
   `);
   const logs = [];
   return { ...env(opts.args || { target_guards: 't64', regression_floor_by_guard: { t32: 0.98 } }, agentT,
-    { logs, deadline: opts.deadline, clock: opts.clock, bench: opts.bench, analysis: opts.analysis, base: opts.base }),
+    { logs, deadline: opts.deadline, clock: opts.clock, bench: opts.bench, analysis: opts.analysis, base: opts.base, kpath: opts.kpath }),
     calls, logs };
 }
 const pairs = (c, base, cand, n = 4) => Array.from({ length: n }, () => ({ case: c, base_ms: base, cand_ms: cand }));
@@ -442,6 +442,29 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
     fs.rmSync(T, { recursive: true, force: true });
   }
 
+  console.log('# offline knowledge by signature (knowledge/mega/kb)');
+  const kbj = (o) => ({ ok: true, out: JSON.stringify(o) });
+  const ex = sandbox({ kpath: '/case', replies: { 'mega:calibrate': CAL, 'mega:kb': kbj({ reason: 'ok', exact: [
+    { rung: 1, speedup: 1.81, patch: '/wf/knowledge/mega/kb/x/1L/patch.diff' }], related: [{ id: 'r1', dir: '/e/kb_mega/related/r1_1L' }] }),
+    'mega:seed': { ok: true, out: 'a'.repeat(40) }, 'mega:plan r1': { lanes: [{ lane_id: 'x', goal: 'g' }] } } });
+  await ex.MEGA_STRATEGY.beforeRound(1);
+  const kbc = ex.calls.find((c) => c.label === 'mega:kb');
+  ok(kbc && /mega_kb\.py resolve --root '\/wf\/knowledge\/mega\/kb' --case '\/case' --gfx gfx942/.test(kbc.prompt) &&
+    ex.lanes().some((l) => l.id === 'kb_1l'), 'an exact signature match becomes a seed lane, verified like any head');
+  await ex.MEGA_STRATEGY.plan(1, 99, { left: 40000 });
+  ok(!/RELATED/.test(ex.calls.find((c) => c.label === 'mega:plan r1').prompt), 'with an exact match, related versions are not listed');
+  const rl = sandbox({ kpath: '/case', replies: { 'mega:calibrate': CAL, 'mega:kb': kbj({ reason: 'ok', exact: [],
+    related: [{ id: 'r1', dir: '/e/kb_mega/related/r1_1L', model: 'm', launches: 1, speedup: 1.8 }] }),
+    'mega:plan r1': { lanes: [{ lane_id: 'x', goal: 'g' }] }, 'mega:plan r2': { lanes: [{ lane_id: 'x', goal: 'g' }] } } });
+  await rl.MEGA_STRATEGY.beforeRound(1); await rl.MEGA_STRATEGY.plan(1, 99, { left: 40000 });
+  rl.lanes().find((l) => l.id === 'x').attempts = 9; await rl.MEGA_STRATEGY.plan(2, 99, { left: 30000 });
+  ok(/"RELATED":\[\{"id":"r1","dir":"\/e\/kb_mega\/related\/r1_1L"/.test(rl.calls.find((c) => c.label === 'mega:plan r1').prompt) &&
+    !rl.lanes().some((l) => /^kb_/.test(l.id)) && !/RELATED/.test(rl.calls.find((c) => c.label === 'mega:plan r2').prompt),
+    'a related version is listed to the lead in round 1 only, never applied');
+  const off = sandbox({ kpath: '/case', args: { target_guards: 't64', mega_kb: 'off' }, replies: { 'mega:calibrate': CAL } });
+  await off.MEGA_STRATEGY.beforeRound(1);
+  ok(!off.calls.some((c) => c.label === 'mega:kb'), 'mega_kb=off reads nothing');
+
   console.log('# headroom: share of the floor');
   const hr = sandbox({ base: [{ name: 'm64', latency_ms: 0.16 }] });
   ok(hr.megaFloorPct(1.4) === null, 'no floor given: no share reported');
@@ -472,7 +495,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const lines = frags.concat(path.join(WF, 'knowledge', 'mega', 'measure.md'))
     .reduce((n, f) => n + fs.readFileSync(f, 'utf8').split('\n').length, 0);
   ok(lines < 150, `role fragments + measure skill stay small (${lines} lines)`);
-  ok(block.split('\n').length < 562, `the mega block stays small (${block.split('\n').length} lines)`);
+  ok(block.split('\n').length < 590, `the mega block stays small (${block.split('\n').length} lines)`);
   ok(block.split('\n').every((l) => l.length <= 120), 'the mega block keeps lines within 120 characters');
 
   console.log(failed ? `\nFAIL: ${failed}` : '\nall passed');

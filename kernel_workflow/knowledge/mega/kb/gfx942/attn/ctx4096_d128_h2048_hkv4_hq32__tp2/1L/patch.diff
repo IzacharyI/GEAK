@@ -1,0 +1,2401 @@
+diff --git a/kernel_src/mega_attn.hip b/kernel_src/mega_attn.hip
+new file mode 100644
+index 0000000..9121acb
+--- /dev/null
++++ b/kernel_src/mega_attn.hip
+@@ -0,0 +1,2081 @@
++// One-launch persistent decode attention block (TP=2) for Qwen3-30B-A3B attention, gfx942.
++// Stages separated by device-scope grid barriers:
++//   S1a  qkv split-K GEMM partials (A = bf16(resid1*w_in), rstd applied later) + per-row sumsq
++//   S1b  per (row, head): sum partials, *rstd, q/k rmsnorm, NeoX rope, q -> qn, k/v -> paged cache slot
++//   S2   split-KV attention (MFMA 16x16x16 bf16), partial (O, m, l) per task
++//   S3   combine partials -> attn bf16
++//   S4   o_proj GEMM, push bf16 tile into local + peer recv buffers (IPC)
++//   S5   wait peer flag (device-side epoch), rout = ar + resid1, rmsnorm*w_post, per-token fp8 quant
++#include <hip/hip_runtime.h>
++#include <stdint.h>
++#include <string.h>
++
++typedef uint16_t bf16;
++typedef short s4 __attribute__((ext_vector_type(4)));
++typedef float f4 __attribute__((ext_vector_type(4)));
++typedef unsigned u4v __attribute__((ext_vector_type(4)));
++__device__ __forceinline__ void nt_st16(void* p, uint4 v) { u4v t = {v.x, v.y, v.z, v.w}; __builtin_nontemporal_store(t, (u4v*)p); }
++__device__ __forceinline__ uint4 nt_ld16(const void* p) { u4v t = __builtin_nontemporal_load((const u4v*)p); return make_uint4(t[0], t[1], t[2], t[3]); }
++
++#ifndef KNT
++#define KNT 1
++#endif
++#if KNT
++#define KLD(ptr) nt_ld16(ptr)
++#else
++#define KLD(ptr) (*(const uint4*)(ptr))
++#endif
++#define H 2048
++#define HQ 16
++#define HKV 2
++#define D 128
++#define NQKV 2560
++#define CTX 4096
++#define PS 16
++#define NPAGE 256
++#define NTHR 256
++#define RSTR (1024 * H)  // bf16 elements per (parity, src) recv region (4 MB: 512 fp32 rows)
++
++struct Params {
++  const bf16 *x, *resid, *w_in, *wqkv, *qw, *kw, *cosb, *sinb, *wo, *w_post;
++  const long long *pos, *slot;
++  const int *bt;
++  bf16 *kc, *vc, *qn, *resid1, *attn, *rout;
++  uint8_t *q8;
++  float *s;
++  float *qkvp;  // [ks1][Mpad][NQKV]
++  float *ssp;   // [ks1][Mpad]
++  float *part;  // [tasks][8][128]
++  float *ml;    // [tasks][8][2]
++  bf16 *recv_local, *recv_peer;  // [2 parity][2 src][256][H]
++  unsigned *flag_local, *flag_peer;  // [2] (stride 16 words)
++  unsigned long long *bar;
++  unsigned *epoch;
++  int M, rank, nblocks, ks1, S;
++  float scale_log2;
++  float eps;
++  int stop;
++  int barmode;
++  int fuse;
++  int nt1;
++  int arslot;
++  int ks4;
++  int ah2;
++  int xmap;
++  int gp;
++  int pf;
++  unsigned *slots;
++  int amap;
++  int dbg;
++  float* qacc;
++  unsigned* acnt;
++  int onb;   // o_proj (orm path): active blocks per XCD (0 = all), so tiles finish and push progressively
++  int orm;   // o_proj row tiles per item (1, 2, 4): W is re-read M/(16*orm) times instead of M/16
++  int kvpf;  // KV warm-up during S1a by S1a-idle blocks: bits 0-3 pages per split, bit 4 nt loads, bits 8-15 first idle local block
++  // [512] per (b, kv head) split-arrival counters (fused combine, dbg & 16)
++  // [256][NQKV] fp32 split-K accumulator (gp & 16), zeroed again after use (S3)
++  // [1024] per-block arrival gens, [1024+32*gi] group-arrived gens, [2048+32*gi] group-go gens
++};
++
++__device__ __forceinline__ float b2f(bf16 u) { return __uint_as_float(((unsigned)u) << 16); }
++__device__ __forceinline__ bf16 f2b(float f) {
++  unsigned u = __float_as_uint(f);
++  u += 0x7fff + ((u >> 16) & 1);
++  return (bf16)(u >> 16);
++}
++__device__ __forceinline__ float rb(float f) { return b2f(f2b(f)); }
++
++__device__ __forceinline__ void unpack8(uint4 v, float* f) {
++  f[0] = __uint_as_float(v.x << 16); f[1] = __uint_as_float(v.x & 0xffff0000u);
++  f[2] = __uint_as_float(v.y << 16); f[3] = __uint_as_float(v.y & 0xffff0000u);
++  f[4] = __uint_as_float(v.z << 16); f[5] = __uint_as_float(v.z & 0xffff0000u);
++  f[6] = __uint_as_float(v.w << 16); f[7] = __uint_as_float(v.w & 0xffff0000u);
++}
++__device__ __forceinline__ unsigned pk(float a, float b) { return (unsigned)f2b(a) | ((unsigned)f2b(b) << 16); }
++
++__device__ __forceinline__ s4 lo4(uint4 v) { s4 r; r[0] = (short)(v.x & 0xffff); r[1] = (short)(v.x >> 16); r[2] = (short)(v.y & 0xffff); r[3] = (short)(v.y >> 16); return r; }
++__device__ __forceinline__ s4 hi4(uint4 v) { s4 r; r[0] = (short)(v.z & 0xffff); r[1] = (short)(v.z >> 16); r[2] = (short)(v.w & 0xffff); r[3] = (short)(v.w >> 16); return r; }
++__device__ __forceinline__ f4 mfma(s4 a, s4 b, f4 c) { return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b, c, 0, 0, 0); }
++
++#define BCF 131072
++#define BCL 262144
++#define OPB8 524288
++#define WOW 2097152
++#define OPL 16777216
++#define RTR 134217728  // with RTC: o_proj items go to the highest local blocks first (attention-idle blocks)
++#define RTW 268435456  // with RTC: plain attn stores + one agent release fence instead of write-through stores
++#define NOINV 1073741824  // with RTC: no agent acquire (L2 invalidate) after the row-tile wait: kernel start already
++                          // invalidated L2, and no CU reads a row tile's attn lines before its counter completes
++#define RTC 67108864  // m64: per-row-tile completion counters replace the post-attention grid barrier
++#ifndef MK_DBG
++#define MK_DBG 0
++#endif
++#ifndef MK_PRUNE
++#define MK_PRUNE 1
++#endif
++#ifndef SIGFENCE
++#define SIGFENCE 0
++#endif
++#ifndef BARMODE
++#define BARMODE 2
++#endif
++// cnt layout (u64 words): [0] global, [16*(1+gi)] group counters, [16*(9+gi)] group generation flags
++__device__ __forceinline__ void grid_barrier(unsigned long long* cnt, unsigned nb) {
++#if BARMODE == 2
++  __builtin_amdgcn_s_waitcnt(0);
++#endif
++  __syncthreads();
++  if (threadIdx.x == 0) {
++#if BARMODE == 0
++    __threadfence();
++    unsigned long long old = __hip_atomic_fetch_add(cnt, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    unsigned long long target = (old / nb + 1) * nb;
++    while (__hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) __builtin_amdgcn_s_sleep(1);
++    __threadfence();
++#elif BARMODE == 2
++    // XCD-aware: block b runs on XCD b%8 (round-robin dispatch). Members drain their stores into the XCD's L2
++    // (vmcnt 0, before the __syncthreads above); only the group's last arriver writes that L2 back (release).
++    const unsigned gi = blockIdx.x & 7;
++    const unsigned ng = nb >> 3;
++    unsigned long long* gc = cnt + 16 * (1 + gi);
++    unsigned long long* gf = cnt + 16 * (9 + gi);
++    const unsigned long long old = __hip_atomic_fetch_add(gc, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    const unsigned long long gen = old / ng + 1;
++    if (old + 1 == gen * ng) {
++      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++      const unsigned long long o2 = __hip_atomic_fetch_add(cnt, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      const unsigned long long t2 = (o2 / 8 + 1) * 8;
++      while (__hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < t2) __builtin_amdgcn_s_sleep(1);
++      __hip_atomic_store(gf, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    } else {
++      while (__hip_atomic_load(gf, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++    }
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++#else
++    const unsigned gi = blockIdx.x & 7;
++    const unsigned ng = nb >> 3;
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    unsigned long long* gc = cnt + 16 * (1 + gi);
++    unsigned long long* gf = cnt + 16 * (9 + gi);
++    const unsigned long long old = __hip_atomic_fetch_add(gc, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    const unsigned long long gen = old / ng + 1;
++    if (old + 1 == gen * ng) {
++      const unsigned long long o2 = __hip_atomic_fetch_add(cnt, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      const unsigned long long t2 = (o2 / 8 + 1) * 8;
++      while (__hip_atomic_load(cnt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < t2) __builtin_amdgcn_s_sleep(1);
++      __hip_atomic_store(gf, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    } else {
++      while (__hip_atomic_load(gf, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++    }
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++#endif
++  }
++  __syncthreads();
++}
++
++// Flag-array barrier: no same-address atomics. Each block stores its gen to its own slot; the XCD group leader
++// (blockIdx < 8) gathers its members' slots, writes back its XCD L2 (release), publishes the group slot, waits for
++// all 8 group slots and invalidates (acquire), then releases its members via the group-go slot.
++__device__ __forceinline__ void flag_barrier(const Params& p, unsigned& gen) {
++#if MK_PRUNE
++  constexpr int BMV = 35;
++#else
++  const int BMV = p.barmode;
++#endif
++  gen++;
++  __builtin_amdgcn_s_waitcnt(0);
++  __syncthreads();
++  const unsigned nb = p.nblocks, ng = nb >> 3, gi = blockIdx.x & 7;
++  unsigned* sl = p.slots;
++  if ((BMV & 15) == 6) {  // flat: every block polls every slot (needs no-fence data scheme)
++    if (threadIdx.x == 0) __hip_atomic_store(sl + 4096 + blockIdx.x, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    if (threadIdx.x < 64) {
++      for (unsigned j = threadIdx.x; j < nb; j += 64)
++        while (__hip_atomic_load(sl + 4096 + j, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++    }
++    __syncthreads();
++    return;
++  }
++  if (blockIdx.x < 8) {
++    if (threadIdx.x < 64) {
++      for (unsigned j = threadIdx.x + 1; j < ng; j += 64)
++        while (__hip_atomic_load(sl + gi + 8 * j, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++      __builtin_amdgcn_wave_barrier();
++      if (threadIdx.x == 0) {
++        if (!(BMV & 16)) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++        __hip_atomic_store(sl + 1024 + 32 * gi, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      }
++      if (threadIdx.x < 8)
++        while (__hip_atomic_load(sl + 1024 + 32 * threadIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++      __builtin_amdgcn_wave_barrier();
++      if (threadIdx.x == 0) {
++        if (!(BMV & 64)) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++        if ((BMV & 15) == 3) __hip_atomic_store(sl + 2048 + 32 * gi, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      }
++    }
++  } else if (threadIdx.x == 0) {
++    __hip_atomic_store(sl + blockIdx.x, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    if ((BMV & 15) == 3) {
++      while (__hip_atomic_load(sl + 2048 + 32 * gi, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++    } else {
++      while (__hip_atomic_load(sl + 1024 + 32 * gi, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++#pragma unroll
++      for (int i = 0; i < 8; i++)
++        while (__hip_atomic_load(sl + 1024 + 32 * i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < gen) __builtin_amdgcn_s_sleep(1);
++    }
++    if (!(BMV & 96)) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++    else if (BMV & 32) { asm volatile("buffer_inv sc0\n\ts_waitcnt vmcnt(0)" ::: "memory"); }
++  }
++  __syncthreads();
++}
++#if MK_PRUNE
++// pruned build: only the flag-array barrier (region.py asserts barmode 35)
++#define GBAR() flag_barrier(p, gen)
++#else
++#define GBAR() do { if (p.barmode >= 3) flag_barrier(p, gen); else grid_barrier(p.bar, nb); } while (0)
++#endif
++
++__device__ __forceinline__ float wsum(float v) {
++#pragma unroll
++  for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o);
++  return v;
++}
++__device__ __forceinline__ float wmax(float v) {
++#pragma unroll
++  for (int o = 32; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o));
++  return v;
++}
++
++// Block GEMM tile: 16 rows x NT*16 cols, K range [kb,ke) split over the 4 waves. Result in lds[16][NT*16].
++template <int NT, class AL>
++__device__ __forceinline__ void gemm_tile(const bf16* __restrict__ W, int n0, int kb, int ke, AL aload, float* lds) {
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6, r = lane & 15, g = lane >> 4;
++  const int kw = (ke - kb) >> 2;
++  const int k0 = kb + w * kw;
++  f4 acc[NT];
++#pragma unroll
++  for (int i = 0; i < NT; i++) acc[i] = f4{0.f, 0.f, 0.f, 0.f};
++  const bf16* wp = W + (size_t)(n0 + r) * H + 8 * g;
++#pragma unroll 4
++  for (int k = k0; k < k0 + kw; k += 32) {
++    uint4 a = aload(r, k + 8 * g);
++    uint4 bv[NT];
++#pragma unroll
++    for (int i = 0; i < NT; i++) bv[i] = *(const uint4*)(wp + (size_t)i * 16 * H + k);
++#pragma unroll
++    for (int i = 0; i < NT; i++) {
++      acc[i] = mfma(lo4(a), lo4(bv[i]), acc[i]);
++      acc[i] = mfma(hi4(a), hi4(bv[i]), acc[i]);
++    }
++  }
++  float* my = lds + w * 16 * NT * 16;
++#pragma unroll
++  for (int i = 0; i < NT; i++)
++#pragma unroll
++    for (int j = 0; j < 4; j++) my[(4 * g + j) * NT * 16 + 16 * i + r] = acc[i][j];
++  __syncthreads();
++  for (int e = threadIdx.x; e < 16 * NT * 16; e += NTHR)
++    lds[e] = lds[e] + lds[e + 16 * NT * 16] + lds[e + 2 * 16 * NT * 16] + lds[e + 3 * 16 * NT * 16];
++  __syncthreads();
++}
++
++// gemm_tile with U k-steps of A and W loads issued before their MFMAs (more bytes in flight per wave)
++template <int NT, int U, class AL>
++__device__ __forceinline__ void gemm_tile_u(const bf16* __restrict__ W, int n0, int kb, int ke, AL aload, float* lds) {
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6, r = lane & 15, g = lane >> 4;
++  const int kw = (ke - kb) >> 2;
++  const int k0 = kb + w * kw;
++  f4 acc[NT];
++#pragma unroll
++  for (int i = 0; i < NT; i++) acc[i] = f4{0.f, 0.f, 0.f, 0.f};
++  const bf16* wp = W + (size_t)(n0 + r) * H + 8 * g;
++  for (int kc = k0; kc < k0 + kw; kc += 32 * U) {
++    uint4 a[U], bv[U][NT];
++#pragma unroll
++    for (int u = 0; u < U; u++) {
++#pragma unroll
++      for (int i = 0; i < NT; i++) bv[u][i] = *(const uint4*)(wp + (size_t)i * 16 * H + kc + 32 * u);
++    }
++#pragma unroll
++    for (int u = 0; u < U; u++) a[u] = aload(r, kc + 32 * u + 8 * g);
++#pragma unroll
++    for (int u = 0; u < U; u++)
++#pragma unroll
++      for (int i = 0; i < NT; i++) {
++        acc[i] = mfma(lo4(a[u]), lo4(bv[u][i]), acc[i]);
++        acc[i] = mfma(hi4(a[u]), hi4(bv[u][i]), acc[i]);
++      }
++  }
++  float* my = lds + w * 16 * NT * 16;
++#pragma unroll
++  for (int i = 0; i < NT; i++)
++#pragma unroll
++    for (int j = 0; j < 4; j++) my[(4 * g + j) * NT * 16 + 16 * i + r] = acc[i][j];
++  __syncthreads();
++  for (int e = threadIdx.x; e < 16 * NT * 16; e += NTHR)
++    lds[e] = lds[e] + lds[e + 16 * NT * 16] + lds[e + 2 * 16 * NT * 16] + lds[e + 3 * 16 * NT * 16];
++  __syncthreads();
++}
++
++// gemm tile (16 rows x NT*16 cols, K split over the 4 waves) whose global loads are row-contiguous (8 rows x 128 B
++// per wave instruction instead of 16 rows x 64 B, ~2.5x the per-CU load rate); each wave stages 64-k sub-chunks of
++// its W and A rows in its own LDS region (XOR-swizzled 16 B chunks) and reads them back in MFMA layout.
++// A rows: A + rr * H for rr < arows, zero beyond.
++template <int NT>
++__device__ __forceinline__ void gemm_tile_l(const bf16* __restrict__ W, int n0, int kb, int ke, const bf16* __restrict__ A, int arows, float* lds) {
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6, r = lane & 15, g = lane >> 4;
++  constexpr int NR = NT * 16 + 16, NI = NR / 8;
++  const int kw = (ke - kb) >> 2, k0 = kb + w * kw;
++  uint4* wl = (uint4*)(lds + w * 1600);
++  f4 acc[NT];
++#pragma unroll
++  for (int i = 0; i < NT; i++) acc[i] = f4{0.f, 0.f, 0.f, 0.f};
++  const int lr = lane >> 3, lc = lane & 7;
++  const bf16* rp[NI];
++#pragma unroll
++  for (int i = 0; i < NI; i++) {
++    const int row = 8 * i + lr;
++    rp[i] = row < NT * 16 ? W + (size_t)(n0 + row) * H + 8 * lc : ((row - NT * 16) < arows ? A + (size_t)(row - NT * 16) * H + 8 * lc : nullptr);
++  }
++  for (int kc = k0; kc < k0 + kw; kc += 256) {
++    uint4 t[4][NI];
++#pragma unroll
++    for (int j = 0; j < 4; j++)
++#pragma unroll
++      for (int i = 0; i < NI; i++) t[j][i] = rp[i] ? *(const uint4*)(rp[i] + kc + 64 * j) : make_uint4(0, 0, 0, 0);
++#pragma unroll
++    for (int j = 0; j < 4; j++) {
++#pragma unroll
++      for (int i = 0; i < NI; i++) {
++        const int row = 8 * i + lr;
++        wl[row * 8 + (lc ^ (row & 7))] = t[j][i];
++      }
++      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++      __builtin_amdgcn_wave_barrier();
++#pragma unroll
++      for (int s2 = 0; s2 < 2; s2++) {
++        const int ci = 4 * s2 + g;
++        const uint4 a = wl[(NT * 16 + r) * 8 + (ci ^ (r & 7))];
++#pragma unroll
++        for (int i = 0; i < NT; i++) {
++          const uint4 b = wl[(16 * i + r) * 8 + (ci ^ (r & 7))];
++          acc[i] = mfma(lo4(a), lo4(b), acc[i]);
++          acc[i] = mfma(hi4(a), hi4(b), acc[i]);
++        }
++      }
++      __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
++      __builtin_amdgcn_wave_barrier();
++    }
++  }
++  __syncthreads();
++  float* my = lds + w * 16 * NT * 16;
++#pragma unroll
++  for (int i = 0; i < NT; i++)
++#pragma unroll
++    for (int j = 0; j < 4; j++) my[(4 * g + j) * NT * 16 + 16 * i + r] = acc[i][j];
++  __syncthreads();
++  for (int e = threadIdx.x; e < 16 * NT * 16; e += NTHR)
++    lds[e] = lds[e] + lds[e + 16 * NT * 16] + lds[e + 2 * 16 * NT * 16] + lds[e + 3 * 16 * NT * 16];
++  __syncthreads();
++}
++
++// o_proj tile of (16*RM) rows x NT*16 cols, K split over the 4 waves; each W fragment feeds RM MFMAs. After the K loop
++// the RM row tiles are reduced through LDS one at a time and handed to epi(rr) (lds[0..16*NT*16) = row tile rr).
++template <int NT, int RM, class AL, class EP>
++__device__ __forceinline__ void gemm_tile_rm(const bf16* __restrict__ W, int n0, int kb, int ke, AL aload, float* lds, EP epi) {
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6, r = lane & 15, g = lane >> 4;
++  const int kw = (ke - kb) >> 2;
++  const int k0 = kb + w * kw;
++  f4 acc[RM][NT];
++#pragma unroll
++  for (int q = 0; q < RM; q++)
++#pragma unroll
++    for (int i = 0; i < NT; i++) acc[q][i] = f4{0.f, 0.f, 0.f, 0.f};
++  const bf16* wp = W + (size_t)(n0 + r) * H + 8 * g;
++#pragma unroll 2
++  for (int k = k0; k < k0 + kw; k += 32) {
++    uint4 a[RM];
++#pragma unroll
++    for (int q = 0; q < RM; q++) a[q] = aload(16 * q + r, k + 8 * g);
++    uint4 bv[NT];
++#pragma unroll
++    for (int i = 0; i < NT; i++) bv[i] = *(const uint4*)(wp + (size_t)i * 16 * H + k);
++#pragma unroll
++    for (int q = 0; q < RM; q++)
++#pragma unroll
++      for (int i = 0; i < NT; i++) {
++        acc[q][i] = mfma(lo4(a[q]), lo4(bv[i]), acc[q][i]);
++        acc[q][i] = mfma(hi4(a[q]), hi4(bv[i]), acc[q][i]);
++      }
++  }
++#pragma unroll
++  for (int q = 0; q < RM; q++) {
++    float* my = lds + w * 16 * NT * 16;
++#pragma unroll
++    for (int i = 0; i < NT; i++)
++#pragma unroll
++      for (int j = 0; j < 4; j++) my[(4 * g + j) * NT * 16 + 16 * i + r] = acc[q][i][j];
++    __syncthreads();
++    for (int e = threadIdx.x; e < 16 * NT * 16; e += NTHR)
++      lds[e] = lds[e] + lds[e + 16 * NT * 16] + lds[e + 2 * 16 * NT * 16] + lds[e + 3 * 16 * NT * 16];
++    __syncthreads();
++    epi(q);
++    __syncthreads();
++  }
++}
++
++// Software-pipelined block GEMM tile (16 rows x NT*16 cols, K split over 4 waves): each wave issues U k-steps of
++// A and W loads before any MFMA (no per-step load->use stall, no divergent row branch). AM 0: A = bf16(rb(x+resid)
++// * w_in) computed on the fly; AM 1: A = attn rows.
++template <int NT, int AM, int U>
++__device__ __forceinline__ void gemm_tile2(const Params& p, const bf16* __restrict__ W, int n0, int kb, int ke, int r0, float* lds) {
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6, r = lane & 15, g = lane >> 4;
++  const int kw = (ke - kb) >> 2;
++  const int k0 = kb + w * kw;
++  const int row = r0 + r;
++  const bool valid = row < p.M;
++  const int rowc = valid ? row : (p.M - 1);
++  const bf16* xa = (AM == 0 ? p.x : p.attn) + (size_t)rowc * H + 8 * g;
++  const bf16* ra = p.resid + (size_t)rowc * H + 8 * g;
++  const bf16* wi = p.w_in + 8 * g;
++  f4 acc[NT];
++#pragma unroll
++  for (int i = 0; i < NT; i++) acc[i] = f4{0.f, 0.f, 0.f, 0.f};
++  const bf16* wp = W + (size_t)(n0 + r) * H + 8 * g;
++  for (int k = k0; k < k0 + kw; k += 32 * U) {
++    uint4 xv[U], rv[U], wv[U], bv[U][NT];
++#pragma unroll
++    for (int u = 0; u < U; u++) {
++      const int kk = k + 32 * u;
++      xv[u] = *(const uint4*)(xa + kk);
++      if (AM == 0) { rv[u] = *(const uint4*)(ra + kk); wv[u] = *(const uint4*)(wi + kk); }
++#pragma unroll
++      for (int i = 0; i < NT; i++) bv[u][i] = *(const uint4*)(wp + (size_t)i * 16 * H + kk);
++    }
++#pragma unroll
++    for (int u = 0; u < U; u++) {
++      uint4 a;
++      if (AM == 0) {
++        float xf[8], rf[8], wf[8], t[8];
++        unpack8(xv[u], xf); unpack8(rv[u], rf); unpack8(wv[u], wf);
++#pragma unroll
++        for (int e = 0; e < 8; e++) t[e] = rb(xf[e] + rf[e]) * wf[e];
++        a.x = pk(t[0], t[1]); a.y = pk(t[2], t[3]); a.z = pk(t[4], t[5]); a.w = pk(t[6], t[7]);
++      } else {
++        a = xv[u];
++      }
++      if (!valid) a = make_uint4(0, 0, 0, 0);
++#pragma unroll
++      for (int i = 0; i < NT; i++) {
++        acc[i] = mfma(lo4(a), lo4(bv[u][i]), acc[i]);
++        acc[i] = mfma(hi4(a), hi4(bv[u][i]), acc[i]);
++      }
++    }
++  }
++  float* my = lds + w * 16 * NT * 16;
++#pragma unroll
++  for (int i = 0; i < NT; i++)
++#pragma unroll
++    for (int j = 0; j < 4; j++) my[(4 * g + j) * NT * 16 + 16 * i + r] = acc[i][j];
++  __syncthreads();
++  for (int e = threadIdx.x; e < 16 * NT * 16; e += NTHR)
++    lds[e] = lds[e] + lds[e + 16 * NT * 16] + lds[e + 2 * 16 * NT * 16] + lds[e + 3 * 16 * NT * 16];
++  __syncthreads();
++}
++template <int NT, int AM>
++__device__ __forceinline__ void gemm_tile2d(const Params& p, const bf16* __restrict__ W, int n0, int kb, int ke, int r0, float* lds) {
++  const int n = ((ke - kb) >> 2) / 32;
++  if ((n & 3) == 0) gemm_tile2<NT, AM, 4>(p, W, n0, kb, ke, r0, lds);
++  else if ((n & 1) == 0) gemm_tile2<NT, AM, 2>(p, W, n0, kb, ke, r0, lds);
++  else gemm_tile2<NT, AM, 1>(p, W, n0, kb, ke, r0, lds);
++}
++
++#define CH 2
++
++__device__ __forceinline__ void attn_task(const Params& p, int task, float* wl) {
++  const int lane = threadIdx.x & 63, r = lane & 15, g = lane >> 4;
++  const int S = p.S;
++  const int bh = task / S, sp = task - bh * S;
++  const int b = bh >> 1, h = bh & 1;
++  const int ppt = NPAGE / S;
++  const int pg0 = sp * ppt;
++  const int* btp = p.bt + b * NPAGE + pg0;
++  // the task's page ids live in registers (lane i: page i and i + 64); readlane avoids a dependent bt load
++  // (and its vmcnt(0) stall) in front of every chunk's K/V loads
++  const int pgr0 = (lane < ppt) ? btp[lane] : -2;
++  const int pgr1 = (lane + 64 < ppt) ? btp[lane + 64] : -2;
++  uint4 kn[CH][4], vn[CH][4];
++  int pn[CH];
++  auto ldc = [&](int pc) {
++#pragma unroll
++    for (int c = 0; c < CH; c++) {
++      const int ix = pc + c;
++      const int page = (ix < 64) ? __builtin_amdgcn_readlane(pgr0, ix) : __builtin_amdgcn_readlane(pgr1, ix - 64);
++      pn[c] = page;
++      const uint4* kp = (const uint4*)(p.kc + (((size_t)page * PS + r) * HKV + h) * D + 32 * g);
++#pragma unroll
++      for (int i = 0; i < 4; i++) kn[c][i] = kp[i];
++#pragma unroll
++      for (int j = 0; j < 4; j++) vn[c][j] = *(const uint4*)(p.vc + (((size_t)page * PS + 4 * g + j) * HKV + h) * D + 8 * r);
++    }
++  };
++  ldc(0);
++  uint4 qv[4];
++  int spage = -1, soff = 0;
++  if (!p.fuse) {
++    if (r < 8) {
++      const uint4* qp = (const uint4*)(p.qn + ((size_t)b * HQ + h * 8 + r) * D + 32 * g);
++#pragma unroll
++      for (int i = 0; i < 4; i++) qv[i] = qp[i];
++    } else {
++#pragma unroll
++      for (int i = 0; i < 4; i++) qv[i] = make_uint4(0, 0, 0, 0);
++    }
++  } else {
++    // fused epilogue: sum split-K partials, *rstd, q-norm, NeoX rope (8 q heads of kv head h)
++    const int ks = p.ks1;
++    const int Mpad = ((p.M + 15) >> 4) * 16;
++    float ss = 0.f;
++    for (int kk = 0; kk < ks; kk++) ss += p.ssp[(size_t)kk * Mpad + b];
++    const float rstd = rsqrtf(ss / H + p.eps);
++    const int col = (h * 8 + (r & 7)) * D + 32 * g;
++    const long long ps = p.pos[b];
++    const uint4* qwp = (const uint4*)(p.qw + 32 * g);
++    const uint4* cp = (const uint4*)(p.cosb + ps * 64 + 32 * (g & 1));
++    const uint4* spp = (const uint4*)(p.sinb + ps * 64 + 32 * (g & 1));
++    uint4 qwv[4], cv[4], sv[4];
++#pragma unroll
++    for (int i = 0; i < 4; i++) { qwv[i] = qwp[i]; cv[i] = cp[i]; sv[i] = spp[i]; }
++    float v[32];
++#pragma unroll
++    for (int e = 0; e < 32; e++) v[e] = 0.f;
++    for (int kk = 0; kk < ks; kk++) {
++      const float4* src = (const float4*)(p.qkvp + ((size_t)kk * Mpad + b) * NQKV + col);
++#pragma unroll
++      for (int i = 0; i < 8; i++) { const float4 t = src[i]; v[4 * i] += t.x; v[4 * i + 1] += t.y; v[4 * i + 2] += t.z; v[4 * i + 3] += t.w; }
++    }
++    float hs = 0.f;
++#pragma unroll
++    for (int e = 0; e < 32; e++) { v[e] = rb(v[e] * rstd); hs += v[e] * v[e]; }
++    hs += __shfl_xor(hs, 16);
++    hs += __shfl_xor(hs, 32);
++    const float hr = rsqrtf(hs / D + p.eps);
++    const float sg = (g < 2) ? -1.f : 1.f;
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++      float wf[8], cf[8], sf[8];
++      unpack8(qwv[i], wf); unpack8(cv[i], cf); unpack8(sv[i], sf);
++      float y[8];
++#pragma unroll
++      for (int e = 0; e < 8; e++) {
++        const float x = rb(v[8 * i + e] * hr * wf[e]);
++        const float xp = __shfl_xor(x, 32);
++        y[e] = x * cf[e] + sg * xp * sf[e];
++      }
++      uint4 q; q.x = pk(y[0], y[1]); q.y = pk(y[2], y[3]); q.z = pk(y[4], y[5]); q.w = pk(y[6], y[7]);
++      qv[i] = (r < 8) ? q : make_uint4(0, 0, 0, 0);
++    }
++    // does this task own the page holding the new token?
++    const long long sl = p.slot[b];
++    const int sp_page = (int)(sl >> 4);
++    const bool own = (pgr0 == sp_page) || (pgr1 == sp_page);
++    if (__any(own)) {
++      spage = sp_page;
++      soff = (int)(sl & 15);
++      // new k (qk-norm + rope) and v of kv head h: lane holds d = lane, lane + 64
++      float k0 = 0.f, k1 = 0.f, v0 = 0.f, v1 = 0.f;
++      for (int kk = 0; kk < ks; kk++) {
++        const float* src = p.qkvp + ((size_t)kk * Mpad + b) * NQKV;
++        k0 += src[(16 + h) * D + lane]; k1 += src[(16 + h) * D + lane + 64];
++        v0 += src[(18 + h) * D + lane]; v1 += src[(18 + h) * D + lane + 64];
++      }
++      k0 = rb(k0 * rstd); k1 = rb(k1 * rstd); v0 = rb(v0 * rstd); v1 = rb(v1 * rstd);
++      const float khs = wsum(k0 * k0 + k1 * k1);
++      const float khr = rsqrtf(khs / D + p.eps);
++      k0 = rb(k0 * khr * b2f(p.kw[lane]));
++      k1 = rb(k1 * khr * b2f(p.kw[lane + 64]));
++      const float c = b2f(p.cosb[ps * 64 + lane]), s = b2f(p.sinb[ps * 64 + lane]);
++      const bf16 y0 = f2b(k0 * c - k1 * s), y1 = f2b(k1 * c + k0 * s);
++      bf16* kd = p.kc + ((size_t)sl * HKV + h) * D;
++      bf16* vd = p.vc + ((size_t)sl * HKV + h) * D;
++      kd[lane] = y0; kd[lane + 64] = y1;
++      vd[lane] = f2b(v0); vd[lane + 64] = f2b(v1);
++      wl[lane] = b2f(y0); wl[lane + 64] = b2f(y1);
++      wl[128 + lane] = v0; wl[192 + lane] = v1;
++      __builtin_amdgcn_wave_barrier();
++      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++    }
++  }
++  f4 o[8];
++#pragma unroll
++  for (int i = 0; i < 8; i++) o[i] = f4{0.f, 0.f, 0.f, 0.f};
++  float m_run = -INFINITY, l_run = 0.f;
++  for (int pc = 0; pc < ppt; pc += CH) {
++    uint4 kr[CH][4], vr[CH][4];
++    int pr[CH];
++#pragma unroll
++    for (int c = 0; c < CH; c++) {
++      pr[c] = pn[c];
++#pragma unroll
++      for (int i = 0; i < 4; i++) { kr[c][i] = kn[c][i]; vr[c][i] = vn[c][i]; }
++    }
++#pragma unroll
++    for (int c = 0; c < CH; c++) {
++      if (pr[c] == spage) {  // wave-uniform; replace the new token's row with the freshly computed k / v
++        if (r == soff) {
++#pragma unroll
++          for (int i = 0; i < 4; i++) {
++            const float* kp = wl + 32 * g + 8 * i;
++            kr[c][i] = make_uint4(pk(kp[0], kp[1]), pk(kp[2], kp[3]), pk(kp[4], kp[5]), pk(kp[6], kp[7]));
++          }
++        }
++#pragma unroll
++        for (int j = 0; j < 4; j++)
++          if (4 * g + j == soff) {
++            const float* vp = wl + 128 + 8 * r;
++            vr[c][j] = make_uint4(pk(vp[0], vp[1]), pk(vp[2], vp[3]), pk(vp[4], vp[5]), pk(vp[6], vp[7]));
++          }
++      }
++    }
++    if (pc + CH < ppt) ldc(pc + CH);
++    f4 sc[CH];
++#pragma unroll
++    for (int c = 0; c < CH; c++) {
++      sc[c] = f4{0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++      for (int i = 0; i < 4; i++) {
++        sc[c] = mfma(lo4(kr[c][i]), lo4(qv[i]), sc[c]);
++        sc[c] = mfma(hi4(kr[c][i]), hi4(qv[i]), sc[c]);
++      }
++    }
++    // sc[c][j] = S[tok = 4g+j][q = r]
++    float cm = -INFINITY;
++#pragma unroll
++    for (int c = 0; c < CH; c++)
++#pragma unroll
++      for (int j = 0; j < 4; j++) { sc[c][j] *= p.scale_log2; cm = fmaxf(cm, sc[c][j]); }
++    cm = fmaxf(cm, __shfl_xor(cm, 16));
++    cm = fmaxf(cm, __shfl_xor(cm, 32));
++    const float mn = fmaxf(m_run, cm);
++    const float alpha = exp2f(m_run - mn);
++    m_run = mn;
++    float ls = 0.f;
++    s4 pa[CH];
++#pragma unroll
++    for (int c = 0; c < CH; c++)
++#pragma unroll
++      for (int j = 0; j < 4; j++) {
++        float e = exp2f(sc[c][j] - mn);
++        bf16 eb = f2b(e);
++        ls += b2f(eb);
++        pa[c][j] = (short)eb;
++      }
++    l_run = l_run * alpha + ls;
++    float aj[4];
++#pragma unroll
++    for (int j = 0; j < 4; j++) aj[j] = __shfl(alpha, 4 * g + j);
++#pragma unroll
++    for (int i = 0; i < 8; i++)
++#pragma unroll
++      for (int j = 0; j < 4; j++) o[i][j] *= aj[j];
++#pragma unroll
++    for (int c = 0; c < CH; c++) {
++#pragma unroll
++      for (int i = 0; i < 8; i++) {
++        s4 vb;
++#pragma unroll
++        for (int j = 0; j < 4; j++) {
++          const unsigned wd = (i < 2) ? vr[c][j].x : (i < 4) ? vr[c][j].y : (i < 6) ? vr[c][j].z : vr[c][j].w;
++          vb[j] = (short)((i & 1) ? (wd >> 16) : (wd & 0xffff));
++        }
++        o[i] = mfma(pa[c], vb, o[i]);
++      }
++    }
++  }
++  l_run += __shfl_xor(l_run, 16);
++  l_run += __shfl_xor(l_run, 32);
++  float* pp = p.part + (size_t)task * 8 * D;
++  if (g < 2) {
++#pragma unroll
++    for (int j = 0; j < 4; j++)
++#pragma unroll
++      for (int i = 0; i < 8; i++) pp[(4 * g + j) * D + 8 * r + i] = o[i][j];
++  }
++  if (g == 0 && r < 8) {
++    p.ml[(size_t)task * 16 + 2 * r] = m_run;
++    p.ml[(size_t)task * 16 + 2 * r + 1] = l_run;
++  }
++}
++
++// Both-kv-head attention task (b, split): one wave streams whole 8 KB K and V pages (both heads, contiguous 512 B
++// token rows). QK: A = [K_0 | K_1] (16 tok x 256), B = blockdiag(q_0, q_1) -> S^T [16 tok x 16 q heads] in one
++// 16x16 tile; PV: o += P_0 V_0 + P_1 V_1 with row-masked P (rows 0-7 kv head 0, rows 8-15 kv head 1).
++__device__ __forceinline__ void attn_task2(const Params& p, int task, float* wl) {
++  const int lane = threadIdx.x & 63, r = lane & 15, g = lane >> 4;
++  const int S = p.S;
++  const int b = task / S, sp = task - b * S;
++  const int ppt = NPAGE / S;
++  const int pg0 = sp * ppt;
++  const int myh = r >> 3;
++  const int* btp = p.bt + b * NPAGE + pg0;
++  const int pgr0 = (lane < ppt) ? btp[lane] : -2;
++  const int pgr1 = (lane + 64 < ppt) ? btp[lane + 64] : -2;
++  uint4 kn[2][4], vn[2][4];
++  int pn;
++  auto ldp = [&](int ix) {
++    const int page = (ix < 64) ? __builtin_amdgcn_readlane(pgr0, ix) : __builtin_amdgcn_readlane(pgr1, ix - 64);
++    pn = page;
++#pragma unroll
++    for (int h = 0; h < 2; h++) {
++#pragma unroll
++      for (int j = 0; j < 4; j++) kn[h][j] = KLD(p.kc + (((size_t)page * PS + 4 * g + j) * HKV + h) * D + 8 * r);
++    }
++#pragma unroll
++    for (int h = 0; h < 2; h++)
++#pragma unroll
++      for (int j = 0; j < 4; j++) vn[h][j] = KLD(p.vc + (((size_t)page * PS + 4 * g + j) * HKV + h) * D + 8 * r);
++  };
++  if (p.pf) ldp(0);
++  uint4 qv[4];
++  int spage = -1, soff = 0;
++  if (!p.fuse) {
++    const bf16* qp = p.qn + ((size_t)b * HQ + r) * D + 8 * g;
++#pragma unroll
++    for (int i = 0; i < 4; i++) qv[i] = *(const uint4*)(qp + 32 * i);
++  } else {
++    const int ks = p.ks1;
++    const int Mpad = ((p.M + 15) >> 4) * 16;
++    float ss = 0.f;
++    for (int kk = 0; kk < ks; kk++) ss += p.ssp[(size_t)kk * Mpad + b];
++    const float rstd = rsqrtf(ss / H + p.eps);
++    const int col = r * D + 8 * g;
++    const long long ps = p.pos[b];
++    uint4 qwv[4], cv[4], sv[4];
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++      qwv[i] = *(const uint4*)(p.qw + 32 * i + 8 * g);
++      cv[i] = *(const uint4*)(p.cosb + ps * 64 + 32 * (i & 1) + 8 * g);
++      sv[i] = *(const uint4*)(p.sinb + ps * 64 + 32 * (i & 1) + 8 * g);
++    }
++    float v[32];
++#pragma unroll
++    for (int e = 0; e < 32; e++) v[e] = 0.f;
++    for (int kk = 0; kk < ks; kk++) {
++      const float4* src = (const float4*)(p.qkvp + ((size_t)kk * Mpad + b) * NQKV + col);
++#pragma unroll
++      for (int i = 0; i < 8; i++) { const float4 t = src[(i >> 1) * 8 + (i & 1)]; v[4 * i] += t.x; v[4 * i + 1] += t.y; v[4 * i + 2] += t.z; v[4 * i + 3] += t.w; }
++    }
++    float hs = 0.f;
++#pragma unroll
++    for (int e = 0; e < 32; e++) { v[e] = rb(v[e] * rstd); hs += v[e] * v[e]; }
++    hs += __shfl_xor(hs, 16);
++    hs += __shfl_xor(hs, 32);
++    const float hr = rsqrtf(hs / D + p.eps);
++    float xn[32];
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++      float wf[8];
++      unpack8(qwv[i], wf);
++#pragma unroll
++      for (int e = 0; e < 8; e++) xn[8 * i + e] = rb(v[8 * i + e] * hr * wf[e]);
++    }
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++      float cf[8], sf[8];
++      unpack8(cv[i], cf); unpack8(sv[i], sf);
++      const float sg = (i < 2) ? -1.f : 1.f;
++      float y[8];
++#pragma unroll
++      for (int e = 0; e < 8; e++) {
++        const float x = xn[8 * i + e];
++        const float xp = xn[8 * (i ^ 2) + e];
++        y[e] = x * cf[e] + sg * xp * sf[e];
++      }
++      uint4 q; q.x = pk(y[0], y[1]); q.y = pk(y[2], y[3]); q.z = pk(y[4], y[5]); q.w = pk(y[6], y[7]);
++      qv[i] = q;
++    }
++    const long long sl = p.slot[b];
++    const int sp_page = (int)(sl >> 4);
++    const bool own = (pgr0 == sp_page) || (pgr1 == sp_page);
++    if (__any(own)) {
++      spage = sp_page;
++      soff = (int)(sl & 15);
++      const float c = b2f(p.cosb[ps * 64 + lane]), s = b2f(p.sinb[ps * 64 + lane]);
++#pragma unroll
++      for (int h = 0; h < 2; h++) {
++        float k0 = 0.f, k1 = 0.f, v0 = 0.f, v1 = 0.f;
++        for (int kk = 0; kk < ks; kk++) {
++          const float* src = p.qkvp + ((size_t)kk * Mpad + b) * NQKV;
++          k0 += src[(16 + h) * D + lane]; k1 += src[(16 + h) * D + lane + 64];
++          v0 += src[(18 + h) * D + lane]; v1 += src[(18 + h) * D + lane + 64];
++        }
++        k0 = rb(k0 * rstd); k1 = rb(k1 * rstd); v0 = rb(v0 * rstd); v1 = rb(v1 * rstd);
++        const float khs = wsum(k0 * k0 + k1 * k1);
++        const float khr = rsqrtf(khs / D + p.eps);
++        k0 = rb(k0 * khr * b2f(p.kw[lane]));
++        k1 = rb(k1 * khr * b2f(p.kw[lane + 64]));
++        const bf16 y0 = f2b(k0 * c - k1 * s), y1 = f2b(k1 * c + k0 * s);
++        bf16* kd = p.kc + ((size_t)sl * HKV + h) * D;
++        bf16* vd = p.vc + ((size_t)sl * HKV + h) * D;
++        kd[lane] = y0; kd[lane + 64] = y1;
++        vd[lane] = f2b(v0); vd[lane + 64] = f2b(v1);
++        wl[h * 128 + lane] = b2f(y0); wl[h * 128 + lane + 64] = b2f(y1);
++        wl[256 + h * 128 + lane] = v0; wl[256 + h * 128 + lane + 64] = v1;
++      }
++      __builtin_amdgcn_wave_barrier();
++      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++    }
++  }
++  const uint4 z4 = make_uint4(0, 0, 0, 0);
++  uint4 qb[2][4];
++#pragma unroll
++  for (int i = 0; i < 4; i++) { qb[0][i] = myh == 0 ? qv[i] : z4; qb[1][i] = myh == 1 ? qv[i] : z4; }
++  f4 o[8];
++#pragma unroll
++  for (int i = 0; i < 8; i++) o[i] = f4{0.f, 0.f, 0.f, 0.f};
++  float m_run = -INFINITY, l_run = 0.f;
++  for (int pc = 0; pc < ppt; pc++) {
++    uint4 kr[2][4], vr[2][4];
++    if (!p.pf) ldp(pc);
++    const int pr = pn;
++#pragma unroll
++    for (int h = 0; h < 2; h++)
++#pragma unroll
++      for (int i = 0; i < 4; i++) { kr[h][i] = kn[h][i]; vr[h][i] = vn[h][i]; }
++    if (p.pf && pc + 1 < ppt) ldp(pc + 1);
++    if (pr == spage) {
++#pragma unroll
++      for (int h = 0; h < 2; h++) {
++#pragma unroll
++        for (int j = 0; j < 4; j++)
++          if (4 * g + j == soff) {
++            const float* kp = wl + h * 128 + 8 * r;
++            kr[h][j] = make_uint4(pk(kp[0], kp[1]), pk(kp[2], kp[3]), pk(kp[4], kp[5]), pk(kp[6], kp[7]));
++            const float* vp = wl + 256 + h * 128 + 8 * r;
++            vr[h][j] = make_uint4(pk(vp[0], vp[1]), pk(vp[2], vp[3]), pk(vp[4], vp[5]), pk(vp[6], vp[7]));
++          }
++      }
++    }
++    // transpose K (token-row layout: lane (g,r) holds token 4g+j, d 8r..8r+7) through the per-wave LDS tile into
++    // the MFMA A layout (lane (g,r): token r, d 32i+8g)
++    uint4 kt[2][4];
++    u4v* T = (u4v*)(wl + 512);
++#pragma unroll
++    for (int h = 0; h < 2; h++) {
++#pragma unroll
++      for (int j = 0; j < 4; j++) { const uint4 t = kr[h][j]; T[(4 * g + j) * 17 + r] = u4v{t.x, t.y, t.z, t.w}; }
++      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++      __builtin_amdgcn_wave_barrier();
++#pragma unroll
++      for (int i = 0; i < 4; i++) { const u4v t = T[r * 17 + 4 * i + g]; kt[h][i] = make_uint4(t[0], t[1], t[2], t[3]); }
++      __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
++      __builtin_amdgcn_wave_barrier();
++    }
++    f4 sc = f4{0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++    for (int h = 0; h < 2; h++)
++#pragma unroll
++      for (int i = 0; i < 4; i++) {
++        sc = mfma(lo4(kt[h][i]), lo4(qb[h][i]), sc);
++        sc = mfma(hi4(kt[h][i]), hi4(qb[h][i]), sc);
++      }
++    // sc[j] = S[tok 4g+j][q head r]
++    float cm = -INFINITY;
++#pragma unroll
++    for (int j = 0; j < 4; j++) { sc[j] *= p.scale_log2; cm = fmaxf(cm, sc[j]); }
++    cm = fmaxf(cm, __shfl_xor(cm, 16));
++    cm = fmaxf(cm, __shfl_xor(cm, 32));
++    const float mn = fmaxf(m_run, cm);
++    const float alpha = exp2f(m_run - mn);
++    m_run = mn;
++    float ls = 0.f;
++    s4 pa;
++#pragma unroll
++    for (int j = 0; j < 4; j++) {
++      float e = exp2f(sc[j] - mn);
++      bf16 eb = f2b(e);
++      ls += b2f(eb);
++      pa[j] = (short)eb;
++    }
++    l_run = l_run * alpha + ls;
++    float aj[4];
++#pragma unroll
++    for (int j = 0; j < 4; j++) aj[j] = __shfl(alpha, 4 * g + j);
++#pragma unroll
++    for (int i = 0; i < 8; i++)
++#pragma unroll
++      for (int j = 0; j < 4; j++) o[i][j] *= aj[j];
++    const s4 zs = s4{0, 0, 0, 0};
++    const s4 pa0 = myh == 0 ? pa : zs, pa1 = myh == 1 ? pa : zs;
++#pragma unroll
++    for (int h = 0; h < 2; h++) {
++#pragma unroll
++      for (int i = 0; i < 8; i++) {
++        s4 vb;
++#pragma unroll
++        for (int j = 0; j < 4; j++) {
++          const unsigned wd = (i < 2) ? vr[h][j].x : (i < 4) ? vr[h][j].y : (i < 6) ? vr[h][j].z : vr[h][j].w;
++          vb[j] = (short)((i & 1) ? (wd >> 16) : (wd & 0xffff));
++        }
++        o[i] = mfma(h ? pa1 : pa0, vb, o[i]);
++      }
++    }
++  }
++  l_run += __shfl_xor(l_run, 16);
++  l_run += __shfl_xor(l_run, 32);
++  float* pp = p.part + (size_t)task * 16 * D;
++#pragma unroll
++  for (int j = 0; j < 4; j++)
++#pragma unroll
++    for (int i = 0; i < 8; i++) pp[(4 * g + j) * D + 8 * r + i] = o[i][j];
++  if (g == 0) {
++    p.ml[(size_t)task * 32 + 2 * r] = m_run;
++    p.ml[(size_t)task * 32 + 2 * r + 1] = l_run;
++  }
++}
++
++// One-head attention task (b, kv head h, split): fast_free attn2-style wave core. K loaded token-row contiguous
++// (4 x 256 B per instruction) and transposed through a per-wave padded LDS tile; P*V on MFMA as O^T = V^T P^T with
++// P taken straight from the QK^T C layout (no LDS) and V^T built with v_perm; 2-page register ring.
++struct KV8 { u4v k0, k1, k2, k3, v0, v1, v2, v3; };
++template <int R, bool QF, bool FC, bool BC = false>
++__device__ __forceinline__ void attn_task3(const Params& p, int task, float* wl) {
++  const int lane = threadIdx.x & 63, c = lane & 15, g = lane >> 4;
++  const int S = p.S;
++  const int h = task & 1, rest = task >> 1;
++  const int b = rest / S, sp = rest - b * S;
++  const int tid = (b * 2 + h) * S + sp;
++  const int pg0 = sp * NPAGE / S;  // S need not divide NPAGE (uneven page ranges fill every wave slot)
++  const int ppt = (sp + 1) * NPAGE / S - pg0;
++  const int* btp = p.bt + b * NPAGE + pg0;
++  const int pgr0 = (lane < ppt) ? btp[lane] : -2;
++  const int pgr1 = (lane + 64 < ppt) ? btp[lane + 64] : -2;
++  const size_t koff = ((size_t)g * 2 + h) * 128 + 8 * c;
++  const size_t voff = ((size_t)(4 * g) * 2 + h) * 128 + 8 * c;
++  auto pid = [&](int ix) -> int {
++    ix = ix < ppt ? ix : ppt - 1;
++    return (ix < 64) ? __builtin_amdgcn_readlane(pgr0, ix) : __builtin_amdgcn_readlane(pgr1, ix - 64);
++  };
++  auto ldpage = [&](KV8& d_, int ix) {
++    const size_t pg = (size_t)pid(ix) * 4096;
++    const bf16* kp = p.kc + pg + koff;
++    const bf16* vp = p.vc + pg + voff;
++    d_.k0 = __builtin_nontemporal_load((const u4v*)(kp)); d_.k1 = __builtin_nontemporal_load((const u4v*)(kp + 1024));
++    d_.k2 = __builtin_nontemporal_load((const u4v*)(kp + 2048)); d_.k3 = __builtin_nontemporal_load((const u4v*)(kp + 3072));
++    d_.v0 = __builtin_nontemporal_load((const u4v*)(vp)); d_.v1 = __builtin_nontemporal_load((const u4v*)(vp + 256));
++    d_.v2 = __builtin_nontemporal_load((const u4v*)(vp + 512)); d_.v3 = __builtin_nontemporal_load((const u4v*)(vp + 768));
++  };
++  KV8 s0_, s1_, s2_;
++  constexpr bool r3 = R == 3, qfirst = QF;
++  if (!qfirst) { ldpage(s0_, 0); if (r3) ldpage(s1_, 1); }
++  uint4 qv[4];
++  int spage = -1, soff = 0;
++  const int qh = h * 8 + (c & 7);
++  if (MK_DBG && (p.dbg & 1)) {
++#pragma unroll
++    for (int i = 0; i < 4; i++) qv[i] = make_uint4(0x3c003c00u + lane, 0x3c003c00u, 0x3c003c00u, 0x3c003c00u);
++  } else if (!p.fuse) {
++    const bf16* qp = p.qn + ((size_t)b * HQ + qh) * D + 8 * g;
++#pragma unroll
++    for (int i = 0; i < 4; i++) qv[i] = c < 8 ? *(const uint4*)(qp + 32 * i) : make_uint4(0, 0, 0, 0);
++  } else {
++    const int ks = p.ks1;
++    const int Mpad = ((p.M + 15) >> 4) * 16;
++    const int col = qh * D + 8 * g;
++    const long long ps = p.pos[b];
++    uint4 qwv[4], cv[4], sv[4];
++    float v[32];
++#pragma unroll
++    for (int e = 0; e < 32; e++) v[e] = 0.f;
++    const float* qsrc = (p.gp & 16) ? p.qacc : p.qkvp;
++    const int kse = (p.gp & 16) ? 1 : ks;
++    for (int kk = 0; kk < kse; kk++) {
++      const float4* src = (const float4*)(qsrc + ((size_t)kk * Mpad + b) * NQKV + col);
++#pragma unroll
++      for (int i = 0; i < 8; i++) { const float4 t = src[(i >> 1) * 8 + (i & 1)]; v[4 * i] += t.x; v[4 * i + 1] += t.y; v[4 * i + 2] += t.z; v[4 * i + 3] += t.w; }
++    }
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++      qwv[i] = *(const uint4*)(p.qw + 32 * i + 8 * g);
++      cv[i] = *(const uint4*)(p.cosb + ps * 64 + 32 * (i & 1) + 8 * g);
++      sv[i] = *(const uint4*)(p.sinb + ps * 64 + 32 * (i & 1) + 8 * g);
++    }
++    float ss = 0.f;
++    for (int kk = 0; kk < ks; kk++) ss += p.ssp[(size_t)kk * Mpad + b];
++    const float rstd = rsqrtf(ss / H + p.eps);
++    float hs = 0.f;
++#pragma unroll
++    for (int e = 0; e < 32; e++) { v[e] = rb(v[e] * rstd); hs += v[e] * v[e]; }
++    hs += __shfl_xor(hs, 16);
++    hs += __shfl_xor(hs, 32);
++    const float hr = rsqrtf(hs / D + p.eps);
++    float xn[32];
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++      float wf[8];
++      unpack8(qwv[i], wf);
++#pragma unroll
++      for (int e = 0; e < 8; e++) xn[8 * i + e] = rb(v[8 * i + e] * hr * wf[e]);
++    }
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++      float cf[8], sf[8];
++      unpack8(cv[i], cf); unpack8(sv[i], sf);
++      const float sg = (i < 2) ? -1.f : 1.f;
++      float y[8];
++#pragma unroll
++      for (int e = 0; e < 8; e++) y[e] = xn[8 * i + e] * cf[e] + sg * xn[8 * (i ^ 2) + e] * sf[e];
++      uint4 q; q.x = pk(y[0], y[1]); q.y = pk(y[2], y[3]); q.z = pk(y[4], y[5]); q.w = pk(y[6], y[7]);
++      qv[i] = c < 8 ? q : make_uint4(0, 0, 0, 0);
++    }
++    const long long sl = p.slot[b];
++    const int sp_page = (int)(sl >> 4);
++    const bool own = (pgr0 == sp_page) || (pgr1 == sp_page);
++    if (__any(own)) {
++      spage = sp_page;
++      soff = (int)(sl & 15);
++      const float cs = b2f(p.cosb[ps * 64 + lane]), sn = b2f(p.sinb[ps * 64 + lane]);
++      float k0 = 0.f, k1 = 0.f, v0 = 0.f, v1 = 0.f;
++      for (int kk = 0; kk < kse; kk++) {
++        const float* src = qsrc + ((size_t)kk * Mpad + b) * NQKV;
++        k0 += src[(16 + h) * D + lane]; k1 += src[(16 + h) * D + lane + 64];
++        v0 += src[(18 + h) * D + lane]; v1 += src[(18 + h) * D + lane + 64];
++      }
++      k0 = rb(k0 * rstd); k1 = rb(k1 * rstd); v0 = rb(v0 * rstd); v1 = rb(v1 * rstd);
++      const float khs = wsum(k0 * k0 + k1 * k1);
++      const float khr = rsqrtf(khs / D + p.eps);
++      k0 = rb(k0 * khr * b2f(p.kw[lane]));
++      k1 = rb(k1 * khr * b2f(p.kw[lane + 64]));
++      const bf16 y0 = f2b(k0 * cs - k1 * sn), y1 = f2b(k1 * cs + k0 * sn);
++      bf16* kd = p.kc + ((size_t)sl * HKV + h) * D;
++      bf16* vd = p.vc + ((size_t)sl * HKV + h) * D;
++      kd[lane] = y0; kd[lane + 64] = y1;
++      vd[lane] = f2b(v0); vd[lane + 64] = f2b(v1);
++      wl[lane] = b2f(y0); wl[lane + 64] = b2f(y1);
++      wl[128 + lane] = v0; wl[192 + lane] = v1;
++      __builtin_amdgcn_wave_barrier();
++      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++    }
++  }
++  if (qfirst) { ldpage(s0_, 0); if (r3) ldpage(s1_, 1); }
++  u4v* lk = (u4v*)(wl + 256);
++  f4 pacc[8];
++#pragma unroll
++  for (int t = 0; t < 8; t++) pacc[t] = f4{0.f, 0.f, 0.f, 0.f};
++  float m_run = -INFINITY, l_run = 0.f;
++  const float scl = p.scale_log2;
++  auto step = [&](KV8& cur, KV8& nx, int i, int dist) {
++    if (i >= ppt) return;
++    if (i + dist < ppt) ldpage(nx, i + dist);
++    if (MK_DBG && (p.dbg & 2)) {
++      const u4v t = cur.k0 ^ cur.k1 ^ cur.k2 ^ cur.k3 ^ cur.v0 ^ cur.v1 ^ cur.v2 ^ cur.v3;
++      pacc[0][0] += __uint_as_float((t[0] ^ t[1] ^ t[2] ^ t[3]) & 0x3f800000u);
++      return;
++    }
++    u4v kcur[4] = {cur.k0, cur.k1, cur.k2, cur.k3};
++    u4v vr[4] = {cur.v0, cur.v1, cur.v2, cur.v3};
++    if (pid(i) == spage) {  // wave-uniform: replace the new token's row with the freshly computed k / v
++#pragma unroll
++      for (int j = 0; j < 4; j++) {
++        if (4 * j + g == soff) {
++          const float* kp = wl + 8 * c;
++          kcur[j] = u4v{pk(kp[0], kp[1]), pk(kp[2], kp[3]), pk(kp[4], kp[5]), pk(kp[6], kp[7])};
++        }
++        if (4 * g + j == soff) {
++          const float* vp = wl + 128 + 8 * c;
++          vr[j] = u4v{pk(vp[0], vp[1]), pk(vp[2], vp[3]), pk(vp[4], vp[5]), pk(vp[6], vp[7])};
++        }
++      }
++    }
++#pragma unroll
++    for (int j = 0; j < 4; j++) lk[(4 * j + g) * 17 + c] = kcur[j];
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++    __builtin_amdgcn_wave_barrier();
++    u4v kr[4];
++#pragma unroll
++    for (int j = 0; j < 4; j++) kr[j] = lk[c * 17 + 4 * j + g];
++    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
++    __builtin_amdgcn_wave_barrier();
++    f4 sc = f4{0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++    for (int j = 0; j < 4; j++) {
++      const uint4 ku = make_uint4(kr[j][0], kr[j][1], kr[j][2], kr[j][3]);
++      sc = mfma(lo4(ku), lo4(qv[j]), sc);
++      sc = mfma(hi4(ku), hi4(qv[j]), sc);
++    }
++    const float s0 = sc[0] * scl, s1 = sc[1] * scl, s2 = sc[2] * scl, s3 = sc[3] * scl;
++    float mx = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
++    mx = fmaxf(mx, __shfl_xor(mx, 16));
++    mx = fmaxf(mx, __shfl_xor(mx, 32));
++    const float mn = fmaxf(m_run, mx);
++    const float alpha = exp2f(m_run - mn);
++    m_run = mn;
++    const bf16 e0 = f2b(exp2f(s0 - mn)), e1 = f2b(exp2f(s1 - mn)), e2 = f2b(exp2f(s2 - mn)), e3 = f2b(exp2f(s3 - mn));
++    l_run = l_run * alpha + ((b2f(e0) + b2f(e1)) + (b2f(e2) + b2f(e3)));
++    s4 pb;
++    pb[0] = (short)e0; pb[1] = (short)e1; pb[2] = (short)e2; pb[3] = (short)e3;
++#pragma unroll
++    for (int t = 0; t < 8; t++) pacc[t] *= alpha;
++#pragma unroll
++    for (int t = 0; t < 8; t++) {
++      const int w = t >> 1;
++      const unsigned sel = (t & 1) ? 0x07060302u : 0x05040100u;
++      const unsigned a_lo = __builtin_amdgcn_perm(vr[1][w], vr[0][w], sel);
++      const unsigned a_hi = __builtin_amdgcn_perm(vr[3][w], vr[2][w], sel);
++      s4 av;
++      av[0] = (short)(a_lo & 0xffff); av[1] = (short)(a_lo >> 16); av[2] = (short)(a_hi & 0xffff); av[3] = (short)(a_hi >> 16);
++      pacc[t] = mfma(av, pb, pacc[t]);
++    }
++  };
++  if (r3) {
++    for (int it = 0; it < ppt; it += 3) {
++      step(s0_, s2_, it, 2);
++      step(s1_, s0_, it + 1, 2);
++      step(s2_, s1_, it + 2, 2);
++    }
++  } else {
++    for (int it = 0; it < ppt; it += 2) {
++      step(s0_, s1_, it, 1);
++      step(s1_, s0_, it + 1, 1);
++    }
++  }
++  l_run += __shfl_xor(l_run, 16);
++  l_run += __shfl_xor(l_run, 32);
++  if constexpr (BC) {
++    // block combine: this wave's unnormalized (O, m, l) go to its LDS region (after the K-transpose area is done)
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++    __builtin_amdgcn_wave_barrier();
++    if (c < 8) {
++      float* ob = wl + 256 + c * D + 32 * g;
++#pragma unroll
++      for (int r = 0; r < 4; r++) {
++        *(float4*)(ob + 8 * r) = make_float4(pacc[0][r], pacc[1][r], pacc[2][r], pacc[3][r]);
++        *(float4*)(ob + 8 * r + 4) = make_float4(pacc[4][r], pacc[5][r], pacc[6][r], pacc[7][r]);
++      }
++      if (g == 0) { wl[256 + 1024 + 2 * c] = m_run; wl[256 + 1024 + 2 * c + 1] = l_run; }
++    }
++    return;
++  }
++  if (c < 8) {
++    if (!FC && (p.dbg & 65536)) {
++      // bf16 partials: half the bytes the post-attention release has to write back from L2
++      bf16* pob = (bf16*)p.part + ((size_t)tid * 8 + c) * D + 32 * g;
++#pragma unroll
++      for (int r = 0; r < 4; r++)
++        *(uint4*)(pob + 8 * r) = make_uint4(pk(pacc[0][r], pacc[1][r]), pk(pacc[2][r], pacc[3][r]), pk(pacc[4][r], pacc[5][r]), pk(pacc[6][r], pacc[7][r]));
++    } else {
++    float* pob = p.part + ((size_t)tid * 8 + c) * D + 32 * g;
++#pragma unroll
++    for (int r = 0; r < 4; r++) {
++      *(float4*)(pob + 8 * r) = make_float4(pacc[0][r], pacc[1][r], pacc[2][r], pacc[3][r]);
++      *(float4*)(pob + 8 * r + 4) = make_float4(pacc[4][r], pacc[5][r], pacc[6][r], pacc[7][r]);
++    }
++    }
++    if (g == 0) {
++      p.ml[(size_t)tid * 16 + 2 * c] = m_run;
++      p.ml[(size_t)tid * 16 + 2 * c + 1] = l_run;
++    }
++  }
++  if (FC && (p.dbg & 16)) {
++    // fused combine: all S splits of (b, h) run on this XCD (AMAP 2), so the partials meet in its L2. The last
++    // arriving split (relaxed L2 atomic after its stores are acked) combines them; no fence, no extra grid barrier.
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
++    __builtin_amdgcn_s_waitcnt(0);
++    unsigned old = 0;
++    if (lane == 0) old = __hip_atomic_fetch_add(p.acnt + (b * 2 + h), 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    old = __builtin_amdgcn_readfirstlane(old);
++    if (old == (unsigned)(S - 1)) {
++      if (lane == 0) __hip_atomic_store(p.acnt + (b * 2 + h), 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      asm volatile("buffer_inv sc0\n\ts_waitcnt vmcnt(0)" ::: "memory");
++      const int t0 = (b * 2 + h) * S;
++      const int qh = lane >> 3, d0 = (lane & 7) * 16;
++      float2 mlv[16];
++#pragma unroll
++      for (int s2 = 0; s2 < 16; s2++) mlv[s2] = s2 < S ? *(const float2*)(p.ml + (size_t)(t0 + s2) * 16 + 2 * qh) : make_float2(-INFINITY, 0.f);
++      float mx = -INFINITY;
++#pragma unroll
++      for (int s2 = 0; s2 < 16; s2++) mx = fmaxf(mx, mlv[s2].x);
++      float L = 0.f;
++#pragma unroll
++      for (int s2 = 0; s2 < 16; s2++) { mlv[s2].x = s2 < S ? exp2f(mlv[s2].x - mx) : 0.f; L += mlv[s2].x * mlv[s2].y; }
++      const float inv = 1.f / L;
++      float acc[16];
++#pragma unroll
++      for (int e = 0; e < 16; e++) acc[e] = 0.f;
++      const float* src = p.part + ((size_t)t0 * 8 + qh) * D + d0;
++#pragma unroll
++      for (int s0 = 0; s0 < 16; s0 += 4) {
++        if (s0 < S) {
++          float4 v[4][4];
++#pragma unroll
++          for (int u = 0; u < 4; u++)
++#pragma unroll
++            for (int q = 0; q < 4; q++) v[u][q] = *(const float4*)(src + (size_t)(s0 + u) * 8 * D + 4 * q);
++#pragma unroll
++          for (int u = 0; u < 4; u++) {
++            const float wgt = mlv[s0 + u].x;
++#pragma unroll
++            for (int q = 0; q < 4; q++) {
++              acc[4 * q] += wgt * v[u][q].x; acc[4 * q + 1] += wgt * v[u][q].y;
++              acc[4 * q + 2] += wgt * v[u][q].z; acc[4 * q + 3] += wgt * v[u][q].w;
++            }
++          }
++        }
++      }
++      uint4 o0, o1;
++      o0.x = pk(acc[0] * inv, acc[1] * inv); o0.y = pk(acc[2] * inv, acc[3] * inv);
++      o0.z = pk(acc[4] * inv, acc[5] * inv); o0.w = pk(acc[6] * inv, acc[7] * inv);
++      o1.x = pk(acc[8] * inv, acc[9] * inv); o1.y = pk(acc[10] * inv, acc[11] * inv);
++      o1.z = pk(acc[12] * inv, acc[13] * inv); o1.w = pk(acc[14] * inv, acc[15] * inv);
++      uint4* dst = (uint4*)(p.attn + ((size_t)b * HQ + h * 8 + qh) * D + d0);
++      dst[0] = o0; dst[1] = o1;
++    }
++  }
++}
++
++template <int NT>
++__device__ __forceinline__ void s1a(const Params& p, float* lds, float* lds2) {
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6;
++  const int nb = p.nblocks, M = p.M;
++  const int RT = (M + 15) >> 4;
++  const int Mpad = RT * 16;
++  {
++    const int ks = p.ks1;
++    const int kspan = H / ks;
++    const int nct = NQKV / (NT * 16);
++    const int items = RT * nct * ks;
++    // xmap: XCD x = blockIdx%8 owns column tiles ct = 8*j + x, so its L2 holds 1/8 of W (read once from HBM)
++    const int xm = p.xmap, xb = xm ? (blockIdx.x & 7) : 0, lb = xm ? (blockIdx.x >> 3) : blockIdx.x;
++    const int nbx = xm ? (nb >> 3) : nb, nctx = xm ? (nct >> 3) : nct, itemsx = xm ? (items >> 3) : items;
++    for (int it = lb; it < itemsx; it += nbx) {
++      const int kk = it % ks;
++      const int ct = ((it / ks) % nctx) * (xm ? 8 : 1) + xb;
++      const int rt = it / (ks * nctx);
++      const int r0 = rt * 16;
++      const bool first = (ct == 0);
++      float ss = 0.f;
++      if (p.gp & 1) {
++        if (first) {
++          // resid1 rows + per-row sum of squares for this K slice (separate pass; keeps the GEMM loop store-free)
++          if (threadIdx.x < 16) lds2[threadIdx.x] = 0.f;
++          __syncthreads();
++          const int cpr = kspan / 8;
++          for (int e = threadIdx.x; e < 16 * cpr; e += NTHR) {
++            const int rr = e / cpr, c = kk * kspan + 8 * (e % cpr), row = r0 + rr;
++            if (row < M) {
++              const uint4 xv = *(const uint4*)(p.x + (size_t)row * H + c);
++              const uint4 rv = *(const uint4*)(p.resid + (size_t)row * H + c);
++              float xf[8], rf[8], r1[8];
++              unpack8(xv, xf); unpack8(rv, rf);
++              float q = 0.f;
++#pragma unroll
++              for (int e2 = 0; e2 < 8; e2++) { r1[e2] = rb(xf[e2] + rf[e2]); q += r1[e2] * r1[e2]; }
++              uint4 o; o.x = pk(r1[0], r1[1]); o.y = pk(r1[2], r1[3]); o.z = pk(r1[4], r1[5]); o.w = pk(r1[6], r1[7]);
++              *(uint4*)(p.resid1 + (size_t)row * H + c) = o;
++              atomicAdd(&lds2[rr], q);
++            }
++          }
++          __syncthreads();
++          if (threadIdx.x < 16) p.ssp[(size_t)kk * Mpad + r0 + threadIdx.x] = lds2[threadIdx.x];
++          __syncthreads();
++        }
++        gemm_tile2d<NT, 0>(p, p.wqkv, ct * NT * 16, kk * kspan, (kk + 1) * kspan, r0, lds);
++      } else {
++        auto aload = [&](int rr, int k) -> uint4 {
++          const int row = r0 + rr;
++          if (row >= M) return make_uint4(0, 0, 0, 0);
++          uint4 xv = *(const uint4*)(p.x + (size_t)row * H + k);
++          uint4 rv = *(const uint4*)(p.resid + (size_t)row * H + k);
++          uint4 wv = *(const uint4*)(p.w_in + k);
++          float xf[8], rf[8], wf[8], r1[8];
++          unpack8(xv, xf); unpack8(rv, rf); unpack8(wv, wf);
++  #pragma unroll
++          for (int e = 0; e < 8; e++) { r1[e] = rb(xf[e] + rf[e]); }
++          if (first) {
++  #pragma unroll
++            for (int e = 0; e < 8; e++) ss += r1[e] * r1[e];
++            uint4 o; o.x = pk(r1[0], r1[1]); o.y = pk(r1[2], r1[3]); o.z = pk(r1[4], r1[5]); o.w = pk(r1[6], r1[7]);
++            *(uint4*)(p.resid1 + (size_t)row * H + k) = o;
++          }
++          uint4 a;
++          a.x = pk(r1[0] * wf[0], r1[1] * wf[1]); a.y = pk(r1[2] * wf[2], r1[3] * wf[3]);
++          a.z = pk(r1[4] * wf[4], r1[5] * wf[5]); a.w = pk(r1[6] * wf[6], r1[7] * wf[7]);
++          return a;
++        };
++        gemm_tile<NT>(p.wqkv, ct * NT * 16, kk * kspan, (kk + 1) * kspan, aload, lds);
++      }
++      float* dst = p.qkvp + ((size_t)kk * Mpad + r0) * NQKV + ct * NT * 16;
++      for (int e = threadIdx.x; e < 16 * NT * 16; e += NTHR) dst[(e / (NT * 16)) * NQKV + (e % (NT * 16))] = lds[e];
++      if (first && !(p.gp & 1)) {
++        // ss per lane belongs to row r = lane&15; reduce across g and waves
++        ss += __shfl_xor(ss, 16);
++        ss += __shfl_xor(ss, 32);
++        if (lane < 16) lds2[w * 16 + lane] = ss;
++        __syncthreads();
++        if (threadIdx.x < 16)
++          p.ssp[(size_t)kk * Mpad + r0 + threadIdx.x] = lds2[threadIdx.x] + lds2[16 + threadIdx.x] + lds2[32 + threadIdx.x] + lds2[48 + threadIdx.x];
++      }
++      __syncthreads();
++    }
++  }
++}
++
++// Big-tile qkv GEMM (M >= 64): block item = 64 rows x (4*NTW*16) cols x K slice. Per 64-k chunk the block builds
++// A = bf16(rb(x+resid)*w_in) for its 64 rows once into LDS (shared by the 4 waves); wave w owns NTW 16-col tiles and
++// all 4 row tiles (W read once per 64 rows, A once per 4*NTW*16 cols). Partials go straight from registers to qkvp.
++#define TS(k) do { if ((MK_DBG && (p.dbg & 4096)) && threadIdx.x == 0) { ((unsigned long long*)(p.part + 6000000))[blockIdx.x * 16 + (k)] = __builtin_amdgcn_s_memrealtime(); } } while (0)
++template <int NTW, bool ALL = false>
++__device__ __forceinline__ void s1a_big(const Params& p, float* lds) {
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6, r = lane & 15, g = lane >> 4;
++  const int nb = p.nblocks, M = p.M;
++  const int Mpad = ((M + 15) >> 4) * 16;
++  const int ks = p.ks1, kspan = H / ks;
++  constexpr int CB = 4 * NTW * 16;
++  const int ncb = NQKV / CB, nrg = (M + 63) >> 6;
++  const int items = nrg * ncb * ks;
++  // gp & 16: XCD x = blockIdx % 8 owns column blocks cb = 8 j + x (requires ncb % 8 == 0); the ks K-slices of a
++  // column block reduce with fp32 atomics in that XCD's L2 into qacc
++  const bool xa = (p.gp & 16) && (ncb & 7) == 0;
++  const int xb = xa ? (blockIdx.x & 7) : 0, lbk = xa ? (blockIdx.x >> 3) : blockIdx.x, nbk = xa ? (nb >> 3) : nb;
++  const int ncbk = xa ? (ncb >> 3) : ncb;
++  const int itemsk = (MK_DBG && (p.dbg & 1024)) ? 0 : nrg * ncbk * ks;
++  for (int it = lbk; it < itemsk; it += nbk) {
++    const int kk = it % ks, cb = ((it / ks) % ncbk) * (xa ? 8 : 1) + xb, rg = it / (ks * ncbk);
++    const int r0 = rg * 64;
++    // ks 7 (ALL only): 32 64-wide K chunks split 5,5,5,5,4,4,4 so an XCD has 35 items for its 38 CUs (no CU runs two)
++    const int k0 = (ALL && ks == 7) ? (kk * 4 + min(kk, 4)) * 64 : kk * kspan;
++    const bool first = (cb == 0);
++    const int n0 = cb * CB + w * NTW * 16;
++    f4 acc[4][NTW];
++#pragma unroll
++    for (int a = 0; a < 4; a++)
++#pragma unroll
++      for (int i = 0; i < NTW; i++) acc[a][i] = f4{0.f, 0.f, 0.f, 0.f};
++    float ss[2] = {0.f, 0.f};
++    const int fr = threadIdx.x >> 3, fc = threadIdx.x & 7;
++    auto ldW = [&](uint4 (&bv)[2][NTW], int kc) {
++#pragma unroll
++      for (int s2 = 0; s2 < 2; s2++)
++#pragma unroll
++        for (int i = 0; i < NTW; i++) bv[s2][i] = (MK_DBG && (p.dbg & 256)) ? make_uint4(kc, 0, 0, 0) : *(const uint4*)(p.wqkv + (size_t)(n0 + 16 * i + r) * H + kc + 32 * s2 + 8 * g);
++    };
++    auto ldX = [&](uint4 (&xr)[2][3], int kc) {
++#pragma unroll
++      for (int q = 0; q < 2; q++) {
++        const int row = r0 + fr + 32 * q, k = kc + 8 * fc;
++        if (MK_DBG && (p.dbg & 512)) {
++          xr[q][0] = make_uint4(k, 0, 0, 0); xr[q][1] = make_uint4(0, 0, 0, 0);
++        } else if (row < M) {
++          xr[q][0] = *(const uint4*)(p.x + (size_t)row * H + k);
++          xr[q][1] = *(const uint4*)(p.resid + (size_t)row * H + k);
++        } else {
++          xr[q][0] = make_uint4(0, 0, 0, 0); xr[q][1] = make_uint4(0, 0, 0, 0);
++        }
++        xr[q][2] = *(const uint4*)(p.w_in + k);
++      }
++    };
++    auto fill = [&](const uint4 (&xr)[2][3], int kc, bf16* At) {
++#pragma unroll
++      for (int q = 0; q < 2; q++) {
++        const int rr = fr + 32 * q, row = r0 + rr, k = kc + 8 * fc;
++        float xf[8], rf[8], wf[8], r1[8];
++        unpack8(xr[q][0], xf); unpack8(xr[q][1], rf); unpack8(xr[q][2], wf);
++#pragma unroll
++        for (int e = 0; e < 8; e++) r1[e] = rb(xf[e] + rf[e]);
++        if (first && row < M) {
++          float sq = 0.f;
++#pragma unroll
++          for (int e = 0; e < 8; e++) sq += r1[e] * r1[e];
++          ss[q] += sq;
++          uint4 o; o.x = pk(r1[0], r1[1]); o.y = pk(r1[2], r1[3]); o.z = pk(r1[4], r1[5]); o.w = pk(r1[6], r1[7]);
++          *(uint4*)(p.resid1 + (size_t)row * H + k) = o;
++        }
++        uint4 a;
++        a.x = pk(r1[0] * wf[0], r1[1] * wf[1]); a.y = pk(r1[2] * wf[2], r1[3] * wf[3]);
++        a.z = pk(r1[4] * wf[4], r1[5] * wf[5]); a.w = pk(r1[6] * wf[6], r1[7] * wf[7]);
++        *(uint4*)(At + rr * 72 + 8 * fc) = a;
++      }
++    };
++    auto mm = [&](const uint4 (&bv)[2][NTW], const bf16* At) {
++#pragma unroll
++      for (int s2 = 0; s2 < 2; s2++) {
++#pragma unroll
++        for (int a = 0; a < 4; a++) {
++          const uint4 av = *(const uint4*)(At + (16 * a + r) * 72 + 32 * s2 + 8 * g);
++#pragma unroll
++          for (int i = 0; i < NTW; i++) {
++            acc[a][i] = mfma(lo4(av), lo4(bv[s2][i]), acc[a][i]);
++            acc[a][i] = mfma(hi4(av), hi4(bv[s2][i]), acc[a][i]);
++          }
++        }
++      }
++    };
++    bf16* At0 = (bf16*)lds;
++    bf16* At1 = At0 + 64 * 72;
++    if constexpr (ALL) {
++      // kspan == 256: every W / x / resid load of the item is issued up front (one DRAM latency, not four)
++      uint4 w0[2][NTW], w1[2][NTW], w2[2][NTW], w3[2][NTW], x0[2][3], x1[2][3], x2[2][3], x3[2][3];
++      ldW(w0, k0); ldX(x0, k0); ldW(w1, k0 + 64); ldX(x1, k0 + 64);
++      ldW(w2, k0 + 128); ldX(x2, k0 + 128); ldW(w3, k0 + 192); ldX(x3, k0 + 192);
++      const bool c5 = ks == 7 && kk < 4;
++      uint4 w4[2][NTW], x4[2][3];
++      if (c5) { ldW(w4, k0 + 256); ldX(x4, k0 + 256); }
++      TS(1);
++      __syncthreads();
++      fill(x0, k0, At0); fill(x1, k0 + 64, At1);
++      __syncthreads();
++      TS(2);
++      const int nrep = (MK_DBG && (p.dbg & 8192)) ? 8 : 1;
++#pragma unroll 1
++      for (int rp = 0; rp < nrep; rp++) { mm(w0, At0); mm(w1, At1); }
++      __syncthreads();
++      TS(3);
++      fill(x2, k0 + 128, At0); fill(x3, k0 + 192, At1);
++      __syncthreads();
++      mm(w2, At0); mm(w3, At1);
++      if (c5) {
++        __syncthreads();
++        fill(x4, k0 + 256, At0);
++        __syncthreads();
++        mm(w4, At0);
++      }
++      TS(4);
++    } else {
++    uint4 bA[2][NTW], bB[2][NTW], xA[2][3], xB[2][3];
++    __syncthreads();
++    ldW(bA, k0); ldX(xA, k0);
++    for (int kc = k0; kc < k0 + kspan; kc += 128) {
++      fill(xA, kc, At0);
++      __syncthreads();
++      ldW(bB, kc + 64); ldX(xB, kc + 64);
++      mm(bA, At0);
++      fill(xB, kc + 64, At1);
++      __syncthreads();
++      if (kc + 128 < k0 + kspan) { ldW(bA, kc + 128); ldX(xA, kc + 128); }
++      mm(bB, At1);
++    }
++    }
++    float ss0 = ss[0], ss1 = ss[1];
++    float* dst = xa ? p.qacc + (size_t)r0 * NQKV + n0 : p.qkvp + ((size_t)kk * Mpad + r0) * NQKV + n0;
++    if (xa) {
++#pragma unroll
++      for (int a = 0; a < 4; a++)
++#pragma unroll
++        for (int j = 0; j < 4; j++) {
++          const int row = 16 * a + 4 * g + j;
++          if (r0 + row < M) {
++#pragma unroll
++            for (int i = 0; i < NTW; i++) {
++              if (MK_DBG && (p.dbg & 64)) dst[(size_t)row * NQKV + 16 * i + r] = acc[a][i][j];
++              else if (!(MK_DBG && (p.dbg & 128))) atomicAdd(dst + (size_t)row * NQKV + 16 * i + r, acc[a][i][j]);
++            }
++          }
++        }
++    } else
++#pragma unroll
++    for (int a = 0; a < 4; a++)
++#pragma unroll
++      for (int j = 0; j < 4; j++) {
++        const int row = 16 * a + 4 * g + j;
++        if (r0 + row < Mpad) {
++#pragma unroll
++          for (int i = 0; i < NTW; i++) dst[(size_t)row * NQKV + 16 * i + r] = acc[a][i][j];
++        }
++      }
++    TS(5);
++    if (first) {
++      ss0 += __shfl_xor(ss0, 1); ss0 += __shfl_xor(ss0, 2); ss0 += __shfl_xor(ss0, 4);
++      ss1 += __shfl_xor(ss1, 1); ss1 += __shfl_xor(ss1, 2); ss1 += __shfl_xor(ss1, 4);
++      if (fc == 0) {
++        if (r0 + fr < Mpad) p.ssp[(size_t)kk * Mpad + r0 + fr] = ss0;
++        if (r0 + fr + 32 < Mpad) p.ssp[(size_t)kk * Mpad + r0 + fr + 32] = ss1;
++      }
++    }
++  }
++}
++
++
++// KV warm-up during S1a: blocks with no S1a item (local index >= kvpf>>8) read the first P pages of every attention
++// split of this XCD's sequences (AMAP 2 map: b = 8 bl + x), both heads, K and V, so the attention's first page loads
++// hit warm caches (MALL). Loaded data is folded into a dummy that is never stored (p.stop is never 77).
++__device__ __forceinline__ void kv_prefetch(const Params& p) {
++  const int x = blockIdx.x & 7, lb = blockIdx.x >> 3, lb0 = (p.kvpf >> 8) & 255;
++  if (lb < lb0) return;
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6;
++  const int P = p.kvpf & 15, S = p.S, ppt = NPAGE / S;
++  const int nseq = p.M >> 3, per_i = nseq * S, units = per_i * P;
++  const int wi = (lb - lb0) * 4 + w, nw = ((p.nblocks >> 3) - lb0) * 4;
++  unsigned acc = 0;
++  for (int u = wi; u < units; u += nw) {
++    const int i = u / per_i, rest = u - i * per_i, bl = rest / S, sp = rest - bl * S;
++    const int b = bl * 8 + x;
++    const size_t pg = (size_t)p.bt[b * NPAGE + sp * ppt + i] * 4096;
++    const u4v* kp = (const u4v*)(p.kc + pg) + lane;
++    const u4v* vp = (const u4v*)(p.vc + pg) + lane;
++    u4v t[16];
++    if (p.kvpf & 16) {
++#pragma unroll
++      for (int j = 0; j < 8; j++) { t[j] = __builtin_nontemporal_load(kp + 64 * j); t[8 + j] = __builtin_nontemporal_load(vp + 64 * j); }
++    } else {
++#pragma unroll
++      for (int j = 0; j < 8; j++) { t[j] = kp[64 * j]; t[8 + j] = vp[64 * j]; }
++    }
++#pragma unroll
++    for (int j = 0; j < 16; j++) acc ^= t[j][0];
++  }
++  if (p.stop == 77 && acc == 0x9e3779b9u) p.s[0] = 1.f;
++}
++
++template <int NT4>
++__global__ void __launch_bounds__(NTHR, 2) mega_kernel(Params p) {
++  const unsigned E = __hip_atomic_load(p.epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1;
++  const int par = E & 1;
++  if (MK_DBG && (p.stop == 9 || p.stop >= 100)) {
++    if (blockIdx.x == 0 && threadIdx.x == 0) {
++      __hip_atomic_store(p.flag_local + 64 + (1 - par) * 16, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++      __hip_atomic_store(p.epoch, E, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    }
++    if (p.stop == 9) return;
++  }
++  const int nb = p.nblocks;
++  unsigned gen = (!MK_PRUNE && (p.barmode & 15) == 6) ? __hip_atomic_load(p.slots + 4096 + blockIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : (blockIdx.x < 8) ? __hip_atomic_load(p.slots + 1024 + 32 * blockIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)
++                                  : __hip_atomic_load(p.slots + blockIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++  if (MK_DBG && p.stop >= 100) { for (int i = 0; i < p.stop - 100; i++) GBAR(); return; }
++  __shared__ float lds[4 * 1600];
++  __shared__ float lds2[64];
++  const int lane = threadIdx.x & 63, w = threadIdx.x >> 6;
++  const int M = p.M;
++  const int RT = (M + 15) >> 4;
++  const int Mpad = RT * 16;
++
++  // ---------------- S1a: qkv split-K GEMM partials
++  TS(0);
++#if MK_PRUNE
++  // one code path per instantiation (NT4 1 = m <= 16, 2 = m <= 64, 4 = m > 64): a smaller kernel body
++  if constexpr (NT4 == 1) s1a<2>(p, lds, lds2);
++  else if constexpr (NT4 == 2) s1a_big<1, true>(p, lds);
++  else s1a_big<2>(p, lds);
++  if constexpr (NT4 == 2) { if (p.kvpf) kv_prefetch(p); }
++#else
++  if (p.gp & 4) { if ((p.gp & 40) == 40) s1a_big<1, true>(p, lds); else if (p.gp & 8) s1a_big<1>(p, lds); else s1a_big<2>(p, lds); }
++  else if (p.nt1 == 1) s1a<1>(p, lds, lds2);
++  else if (p.nt1 == 4) s1a<4>(p, lds, lds2);
++  else s1a<2>(p, lds, lds2);
++#endif
++  if (blockIdx.x == 0 && threadIdx.x == 0)
++    __hip_atomic_store(p.flag_local + 64 + (1 - par) * 16, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  if (blockIdx.x == 0 && threadIdx.x < 8)
++    __hip_atomic_store(p.acnt + 512 + (1 - par) * 256 + threadIdx.x * 32, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++  GBAR();
++  TS(6);
++  if (blockIdx.x == 0 && threadIdx.x == 0) __hip_atomic_store(p.epoch, E, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++  if (p.stop == 1) return;
++
++  // ---------------- S1b: per (row, head) epilogue
++  if ((!MK_PRUNE || NT4 == 1) && !p.fuse) {
++    const int ks = p.ks1;
++    const int items = M * 20;
++    for (int it = blockIdx.x * 4 + w; it < items; it += nb * 4) {
++      const int row = it / 20, hd = it % 20;
++      float ss = 0.f;
++      for (int kk = 0; kk < ks; kk++) ss += p.ssp[(size_t)kk * Mpad + row];
++      const float rstd = rsqrtf(ss / H + p.eps);
++      float v0 = 0.f, v1 = 0.f;
++      for (int kk = 0; kk < ks; kk++) {
++        const float* src = p.qkvp + ((size_t)kk * Mpad + row) * NQKV + hd * D;
++        v0 += src[lane];
++        v1 += src[lane + 64];
++      }
++      v0 = rb(v0 * rstd);
++      v1 = rb(v1 * rstd);
++      if (hd < 18) {
++        const bf16* nw = hd < 16 ? p.qw : p.kw;
++        const float hs = wsum(v0 * v0 + v1 * v1);
++        const float hr = rsqrtf(hs / D + p.eps);
++        v0 = rb(v0 * hr * b2f(nw[lane]));
++        v1 = rb(v1 * hr * b2f(nw[lane + 64]));
++        const long long ps = p.pos[row];
++        const float c = b2f(p.cosb[ps * 64 + lane]), s = b2f(p.sinb[ps * 64 + lane]);
++        const float y0 = rb(v0 * c - v1 * s), y1 = rb(v1 * c + v0 * s);
++        bf16* dst;
++        if (hd < 16) dst = p.qn + ((size_t)row * HQ + hd) * D;
++        else dst = p.kc + ((size_t)p.slot[row] * HKV + (hd - 16)) * D;
++        dst[lane] = f2b(y0);
++        dst[lane + 64] = f2b(y1);
++      } else {
++        bf16* dst = p.vc + ((size_t)p.slot[row] * HKV + (hd - 18)) * D;
++        dst[lane] = f2b(v0);
++        dst[lane + 64] = f2b(v1);
++      }
++    }
++  }
++  if (!p.fuse) GBAR();
++  if (p.stop == 2) return;
++
++  // ---------------- S2: split-KV attention
++  {
++    if ((!MK_PRUNE || NT4 != 1) && p.ah2 == 2) {
++      const int tasks = M * 2 * p.S;
++      if (MK_PRUNE || (p.amap == 2 && (M & 7) == 0)) {
++        // XCD-local: sequences b = 8*j + x run on XCD x (blockIdx % 8), so a sequence's q partials, page ids and
++        // attention partials are fetched into / combined from one L2
++        const int x = blockIdx.x & 7, lb = blockIdx.x >> 3, nbx = nb >> 3, S = p.S;
++        const int tx = (M >> 3) * 2 * S;
++        if (NT4 == 2 && (p.dbg & BCF)) {
++          // block combine: the 4 waves of a block run 4 consecutive splits of one (b, h); their partials merge in
++          // LDS, so only S/4 partials per (b, h) reach memory. BCL: the last block of (b, h) to finish (XCD-local
++          // counter) also does the final combine and writes attn, so the separate combine stage and its barrier go.
++          const int S4 = S >> 2;
++          for (int tb = lb; tb * 4 < tx; tb += nbx) {
++            const int tl = tb * 4 + w;
++            const int sp = tl % S, hb = tl / S, h = hb & 1, bl = hb >> 1;
++            const int b = bl * 8 + x;
++            attn_task3<2, false, false, true>(p, (((b * S + sp) << 1) | h), lds + w * 1600);
++            __syncthreads();
++            const int q = threadIdx.x >> 5, d0 = (threadIdx.x & 31) * 4;
++            float mi[4], li[4], mx = -INFINITY;
++#pragma unroll
++            for (int i = 0; i < 4; i++) { mi[i] = lds[i * 1600 + 1280 + 2 * q]; li[i] = lds[i * 1600 + 1281 + 2 * q]; mx = fmaxf(mx, mi[i]); }
++            float L = 0.f;
++            float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
++#pragma unroll
++            for (int i = 0; i < 4; i++) {
++              const float e = exp2f(mi[i] - mx);
++              L += e * li[i];
++              const float4 v = *(const float4*)(lds + i * 1600 + 256 + q * D + d0);
++              o.x += e * v.x; o.y += e * v.y; o.z += e * v.z; o.w += e * v.w;
++            }
++            const int bh = b * 2 + h, sb = sp >> 2;
++            const int tid = bh * S4 + sb;
++            *(float4*)(p.part + ((size_t)tid * 8 + q) * D + d0) = o;
++            if ((threadIdx.x & 31) == 0) { p.ml[(size_t)tid * 16 + 2 * q] = mx; p.ml[(size_t)tid * 16 + 2 * q + 1] = L; }
++            if (p.dbg & BCL) {
++              __builtin_amdgcn_s_waitcnt(0);
++              __syncthreads();
++              if (threadIdx.x == 0) lds2[0] = __uint_as_float(__hip_atomic_fetch_add(p.acnt + bh, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
++              __syncthreads();
++              if (__float_as_uint(lds2[0]) == (unsigned)(S4 - 1)) {
++                if (threadIdx.x == 0) __hip_atomic_store(p.acnt + bh, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                asm volatile("buffer_inv sc0\n\ts_waitcnt vmcnt(0)" ::: "memory");
++                const int t0 = bh * S4;
++                float m2[4], l2[4], M2 = -INFINITY;
++                for (int s2 = 0; s2 < 4; s2++) {
++                  m2[s2] = s2 < S4 ? p.ml[(size_t)(t0 + s2) * 16 + 2 * q] : -INFINITY;
++                  l2[s2] = s2 < S4 ? p.ml[(size_t)(t0 + s2) * 16 + 2 * q + 1] : 0.f;
++                  M2 = fmaxf(M2, m2[s2]);
++                }
++                float L2 = 0.f;
++                float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
++                for (int s2 = 0; s2 < 4; s2++) {
++                  if (s2 < S4) {
++                    const float e = exp2f(m2[s2] - M2);
++                    L2 += e * l2[s2];
++                    const float4 v = *(const float4*)(p.part + ((size_t)(t0 + s2) * 8 + q) * D + d0);
++                    a.x += e * v.x; a.y += e * v.y; a.z += e * v.z; a.w += e * v.w;
++                  }
++                }
++                const float inv = 1.f / L2;
++                if ((p.dbg & RTC) && (p.dbg & RTW)) {
++                  *(uint2*)(p.attn + ((size_t)b * HQ + h * 8 + q) * D + d0) = make_uint2(pk(a.x * inv, a.y * inv), pk(a.z * inv, a.w * inv));
++                  __builtin_amdgcn_s_waitcnt(0);
++                  __syncthreads();
++                  if (threadIdx.x == 0) {
++                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++                    __hip_atomic_fetch_add(p.acnt + 512 + par * 256 + (b >> 4) * 32, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                  }
++                } else if (p.dbg & RTC) {
++                  // write-through (agent-scope) stores, then count this (b, h) into its row tile's counter
++                  unsigned* ap = (unsigned*)(p.attn + ((size_t)b * HQ + h * 8 + q) * D + d0);
++                  __hip_atomic_store(ap, pk(a.x * inv, a.y * inv), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                  __hip_atomic_store(ap + 1, pk(a.z * inv, a.w * inv), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                  __builtin_amdgcn_s_waitcnt(0);
++                  __syncthreads();
++                  if (threadIdx.x == 0) __hip_atomic_fetch_add(p.acnt + 512 + par * 256 + (b >> 4) * 32, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                } else
++                *(uint2*)(p.attn + ((size_t)b * HQ + h * 8 + q) * D + d0) = make_uint2(pk(a.x * inv, a.y * inv), pk(a.z * inv, a.w * inv));
++              }
++            }
++            __syncthreads();
++          }
++        } else
++        for (int tl = lb * 4 + w; tl < tx; tl += nbx * 4) {
++          const int h = tl & 1, rest = tl >> 1, bl = rest / S, sp = rest - bl * S;
++          attn_task3<2, false, (NT4 == 4 || !MK_PRUNE)>(p, (((bl * 8 + x) * S + sp) << 1) | h, lds + w * 1600);
++        }
++        if (NT4 == 2 && (p.kvpf & 0x10000) && lb * 4 + w >= tx && (p.xmap)) {
++          // waves with no attention task warm this XCD's o_proj weight column tiles (ct = 8 j + x) into its L2
++          constexpr int NC = NT4 * 16;
++          const int nidle = nbx * 4 - tx, wi = lb * 4 + w - tx, lane = threadIdx.x & 63;
++          const int per_t = NC * 256, tot = (H / NC / 8) * per_t;
++          unsigned acc = 0;
++          for (int e0 = wi * 64 * 8; e0 < tot; e0 += nidle * 64 * 8) {
++            u4v t[8];
++#pragma unroll
++            for (int j = 0; j < 8; j++) {
++              const int e = e0 + j * 64 + lane;
++              const int tt = e / per_t, wr = e - tt * per_t;
++              t[j] = e < tot ? *((const u4v*)(p.wo + ((size_t)(8 * tt + x) * NC + (wr >> 8)) * H) + (wr & 255)) : u4v{0, 0, 0, 0};
++            }
++#pragma unroll
++            for (int j = 0; j < 8; j++) acc ^= t[j][1];
++          }
++          if (p.stop == 77 && acc == 0x9e3779b9u) p.s[1] = 1.f;
++        }
++        if (NT4 == 2 && (p.dbg & WOW)) {
++          // wo warm-up at the attention tail: every block of XCD x reads a slice of the o_proj column tiles that
++          // XCD x owns (ct = 8 j + x) into its L2 just before the barrier, so o_proj's W loads hit L2
++          constexpr int NC = NT4 * 16;
++          const int per_t = NC * 256, tot = (H / NC / 8) * per_t;
++          unsigned acc = 0;
++          for (int e0 = lb * NTHR * 4; e0 < tot; e0 += nbx * NTHR * 4) {
++            u4v t[4];
++#pragma unroll
++            for (int j = 0; j < 4; j++) {
++              const int e = e0 + j * NTHR + threadIdx.x;
++              const int tt = e / per_t, wr = e - tt * per_t;
++              t[j] = e < tot ? *((const u4v*)(p.wo + ((size_t)(8 * tt + x) * NC + (wr >> 8)) * H) + (wr & 255)) : u4v{0, 0, 0, 0};
++            }
++#pragma unroll
++            for (int j = 0; j < 4; j++) acc ^= t[j][1];
++          }
++          if (p.stop == 77 && acc == 0x9e3779b9u) p.s[1] = 1.f;
++        }
++      } else {
++        const int t0 = p.amap ? blockIdx.x * 4 + w : w * nb + blockIdx.x;
++        for (int t = t0; t < tasks; t += nb * 4) attn_task3<2, false, (NT4 == 4 || !MK_PRUNE)>(p, t, lds + w * 1600);
++      }
++    } else if ((!MK_PRUNE || NT4 == 1) && p.ah2) {
++      const int tasks = M * p.S;
++      for (int t = w * nb + blockIdx.x; t < tasks; t += nb * 4) attn_task2(p, t, lds + w * 1600);
++    } else if (!MK_PRUNE) {
++      const int tasks = M * 2 * p.S;
++      for (int t = w * nb + blockIdx.x; t < tasks; t += nb * 4) attn_task(p, t, lds + w * 256);
++    }
++  }
++  const bool rtc = NT4 == 2 && (p.dbg & RTC) && (p.dbg & BCL);
++  if (!rtc) GBAR();
++  if (p.stop == 3) return;
++
++  // ---------------- S3: combine
++  if ((p.gp & 20) == 20 && (p.gp & 8) && !rtc) {
++    // re-zero this XCD's qacc column blocks (cb = 8 j + x, 64 cols each) for the next call: all readers are done
++    const int x = blockIdx.x & 7, lb = blockIdx.x >> 3, nbx = nb >> 3;
++    const int per_row = (NQKV / 64 / 8) * 16;  // float4s per row owned by this XCD
++    const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
++    for (int e = lb * NTHR + threadIdx.x; e < M * per_row; e += nbx * NTHR) {
++      const int row = e / per_row, rem = e - row * per_row, j = rem >> 4, c4 = rem & 15;
++      *(float4*)(p.qacc + (size_t)row * NQKV + (8 * j + x) * 64 + 4 * c4) = z;
++    }
++  }
++  if (!(p.dbg & 16) && !(NT4 == 2 && (p.dbg & BCL))) {
++    const int items = M * HQ;
++    const int S = (NT4 == 2 && (p.dbg & BCF)) ? (p.S >> 2) : p.S;
++    float* wl = lds + w * 128;
++    const bool xl = (MK_PRUNE && NT4 == 2) || (p.amap == 2 && p.ah2 == 2 && (M & 7) == 0);
++    const int ib = xl ? (blockIdx.x >> 3) * 4 + w : blockIdx.x * 4 + w, is = xl ? (nb >> 3) * 4 : nb * 4;
++    const int iend = xl ? (M >> 3) * HQ : items;
++    for (int il = ib; il < iend; il += is) {
++      const int it = xl ? ((il / HQ) * 8 + (blockIdx.x & 7)) * HQ + il % HQ : il;
++      const int b = it / HQ, qh = it % HQ, h = qh >> 3;
++      const int qpt = p.ah2 == 1 ? 16 : 8;
++      const int q = p.ah2 == 1 ? qh : (qh & 7);
++      const int t0 = p.ah2 == 1 ? b * S : (b * 2 + h) * S;
++      float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
++      if (lane < S) { m0 = p.ml[(size_t)(t0 + lane) * 2 * qpt + 2 * q]; l0 = p.ml[(size_t)(t0 + lane) * 2 * qpt + 2 * q + 1]; }
++      if (lane + 64 < S) { m1 = p.ml[(size_t)(t0 + lane + 64) * 2 * qpt + 2 * q]; l1 = p.ml[(size_t)(t0 + lane + 64) * 2 * qpt + 2 * q + 1]; }
++      const float mx = wmax(fmaxf(m0, m1));
++      const float e0 = (lane < S) ? exp2f(m0 - mx) : 0.f, e1 = (lane + 64 < S) ? exp2f(m1 - mx) : 0.f;
++      const float L = wsum(e0 * l0 + e1 * l1);
++      const float inv = 1.f / L;
++      wl[lane] = e0 * inv;
++      wl[lane + 64] = e1 * inv;
++      __builtin_amdgcn_wave_barrier();
++      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++      float a0 = 0.f, a1 = 0.f;
++      if (NT4 == 2 && (p.dbg & 65536) && !(p.dbg & BCF)) {
++        const unsigned* srcb = (const unsigned*)((const bf16*)p.part + ((size_t)t0 * qpt + q) * D + 2 * lane);
++#pragma unroll 16
++        for (int s = 0; s < S; s++) {
++          const unsigned u = srcb[(size_t)s * qpt * D / 2];
++          const float sc = wl[s];
++          a0 += sc * b2f((bf16)(u & 0xffff)); a1 += sc * b2f((bf16)(u >> 16));
++        }
++      } else {
++      const float* src = p.part + ((size_t)t0 * qpt + q) * D + 2 * lane;
++#pragma unroll 16
++      for (int s = 0; s < S; s++) {
++        const float2 v = *(const float2*)(src + (size_t)s * qpt * D);
++        const float sc = wl[s];
++        a0 += sc * v.x; a1 += sc * v.y;
++      }
++      }
++      *(unsigned*)(p.attn + ((size_t)b * HQ + qh) * D + 2 * lane) = pk(a0, a1);
++      __builtin_amdgcn_wave_barrier();
++    }
++  }
++  if (!(p.dbg & 16) && !(NT4 == 2 && (p.dbg & BCL))) GBAR();
++  if (p.stop == 4) return;
++
++  // ---------------- S4: o_proj + push to local and peer recv buffers
++  const int nact4 = (p.orm > 1) ? min(nb, 8 * min(p.onb ? p.onb : (nb >> 3), (((M + 16 * p.orm - 1) / (16 * p.orm)) * (H / (NT4 * 16))) >> 3))
++                                : min(nb, RT * (H / (NT4 * 16)) * p.ks4);
++  {
++    const int nct = H / (NT4 * 16);
++    const int ks4 = p.ks4;
++    const int items = RT * nct * ks4;
++    bf16* rl = p.recv_local + (size_t)(par * 2 + p.rank) * RSTR;
++    bf16* rp = p.recv_peer + (size_t)(par * 2 + p.rank) * RSTR;
++    const int kspan = H / ks4;
++    const int xm = p.xmap, xb = xm ? (blockIdx.x & 7) : 0, nbx = xm ? (nb >> 3) : nb;
++    const bool rtr = rtc && xm && (p.dbg & RTR);
++    const int lb = rtr ? nbx - 1 - (blockIdx.x >> 3) : xm ? (blockIdx.x >> 3) : blockIdx.x;
++    const int nctx = xm ? (nct >> 3) : nct, itemsx = xm ? (items >> 3) : items;
++    if constexpr (MK_PRUNE && NT4 == 4) {  // m > 64 only (cfg 2 code stays as at fb878bb)
++      if (p.orm > 1) {
++        constexpr int NC = NT4 * 16;
++        const int RM = p.orm;
++        const int RB = (M + 16 * RM - 1) / (16 * RM);
++        const int itx2 = xm ? (RB * nct) >> 3 : RB * nct;
++        const int nbo = p.onb ? min(p.onb, nbx) : nbx;
++        for (int it = lb; lb < nbo && it < itx2; it += nbo) {
++          const int ct = (it % nctx) * (xm ? 8 : 1) + xb, r0 = (it / nctx) * 16 * RM;
++          auto aload = [&](int rr, int k) -> uint4 {
++            const int row = r0 + rr;
++            if (row >= M) return make_uint4(0, 0, 0, 0);
++            return *(const uint4*)(p.attn + (size_t)row * H + k);
++          };
++          auto epi = [&](int q) {
++            for (int e = threadIdx.x; e < 16 * NC / 8; e += NTHR) {
++              const int rr = (8 * e) / NC, cc = (8 * e) % NC;
++              const int row = r0 + 16 * q + rr;
++              if (row < M) {
++                const float* lp = lds + rr * NC + cc;
++                uint4 v;
++                v.x = pk(lp[0], lp[1]); v.y = pk(lp[2], lp[3]); v.z = pk(lp[4], lp[5]); v.w = pk(lp[6], lp[7]);
++                const size_t off = (size_t)row * H + ct * NC + cc;
++                nt_st16(rl + off, v);
++                nt_st16(rp + off, v);
++              }
++            }
++          };
++          (void)RM;
++          gemm_tile_rm<NT4, 2>(p.wo, ct * NC, 0, H, aload, lds, epi);
++        }
++        goto s4_signal;  // label below; orm 2 only
++      }
++    }
++    for (int it = lb; it < itemsx; it += nbx) {
++      const int kk = it % ks4, ct = ((it / ks4) % nctx) * (xm ? 8 : 1) + xb, rt = it / (ks4 * nctx), r0 = rt * 16;
++      if (rtc) {
++        // wait for this row tile's 2 * rows (b, h) final combines, then acquire (invalidate stale attn lines)
++        if (threadIdx.x == 0) {
++          const unsigned tgt = 2u * (unsigned)min(16, M - r0);
++          while (__hip_atomic_load(p.acnt + 512 + par * 256 + rt * 32, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < tgt) __builtin_amdgcn_s_sleep(1);
++          if (p.dbg & NOINV) asm volatile("buffer_inv sc0\n\ts_waitcnt vmcnt(0)" ::: "memory");
++          else __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++        }
++        __syncthreads();
++        if ((p.gp & 20) == 20 && (p.gp & 8)) {
++          // re-zero this row tile's qacc rows in the column blocks this XCD owns (cb = 8 j + x): all readers of
++          // those rows (attention of (b, h), b in the tile) are done. 8 items per (rt, XCD) split the 80 float4s.
++          const int ctl = (it / ks4) % nctx;
++          const float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
++          const int per = 80 / nctx;
++          for (int e = threadIdx.x; e < 16 * per; e += NTHR) {
++            const int rr = e / per, ci = ctl * per + e % per, j = ci >> 4, c4 = ci & 15;
++            if (r0 + rr < M) *(float4*)(p.qacc + (size_t)(r0 + rr) * NQKV + (8 * j + xb) * 64 + 4 * c4) = z;
++          }
++        }
++      }
++      auto aload = [&](int rr, int k) -> uint4 {
++        const int row = r0 + rr;
++        if (row >= M) return make_uint4(0, 0, 0, 0);
++        return *(const uint4*)(p.attn + (size_t)row * H + k);
++      };
++      if ((!MK_PRUNE || NT4 == 1) && (p.gp & 2)) gemm_tile2d<NT4, 1>(p, p.wo, ct * NT4 * 16, kk * kspan, (kk + 1) * kspan, r0, lds);
++      else if (NT4 == 2 && (p.dbg & OPL)) gemm_tile_l<NT4>(p.wo, ct * NT4 * 16, kk * kspan, (kk + 1) * kspan, p.attn + (size_t)r0 * H, M - r0, lds);
++      else if (NT4 == 2 && (p.dbg & OPB8)) gemm_tile_u<NT4, 8>(p.wo, ct * NT4 * 16, kk * kspan, (kk + 1) * kspan, aload, lds);
++      else gemm_tile<NT4>(p.wo, ct * NT4 * 16, kk * kspan, (kk + 1) * kspan, aload, lds);
++      TS(8);
++      constexpr int NC = NT4 * 16;
++      if ((MK_PRUNE && NT4 != 1) || ks4 == 1) {
++        for (int e = threadIdx.x; e < 16 * NC / 8; e += NTHR) {
++          const int rr = (8 * e) / NC, cc = (8 * e) % NC;
++          const int row = r0 + rr;
++          if (row < M) {
++            const float* lp = lds + rr * NC + cc;
++            uint4 v;
++            v.x = pk(lp[0], lp[1]); v.y = pk(lp[2], lp[3]); v.z = pk(lp[4], lp[5]); v.w = pk(lp[6], lp[7]);
++            const size_t off = (size_t)row * H + ct * NC + cc;
++            nt_st16(rl + off, v);
++            if (!(MK_DBG && (p.dbg & 32))) nt_st16(rp + off, v);
++          }
++        }
++      } else {
++        // fp32 split-K partials (lossless wire): slice row = kk * M + row
++        for (int e = threadIdx.x; e < 16 * NC / 4; e += NTHR) {
++          const int rr = (4 * e) / NC, cc = (4 * e) % NC;
++          const int row = r0 + rr;
++          if (row < M) {
++            const float* lp = lds + rr * NC + cc;
++            const uint4 v = make_uint4(__float_as_uint(lp[0]), __float_as_uint(lp[1]), __float_as_uint(lp[2]), __float_as_uint(lp[3]));
++            const size_t off = ((size_t)(kk * M + row) * H + ct * NC + cc) * 2;
++            nt_st16(rl + off, v);
++            if (!(MK_DBG && (p.dbg & 32))) nt_st16(rp + off, v);
++          }
++        }
++      }
++      TS(9);
++      __syncthreads();
++    }
++  s4_signal:
++    // signal: this block's tiles are visible (local + peer). counter per receiving rank per parity.
++    // data went to uncached memory with nt stores; wait for their acks before the relaxed signal.
++    __builtin_amdgcn_s_waitcnt(0);
++    __syncthreads();
++    if (MK_PRUNE || p.arslot) {
++      // per-block epoch slots (plain stores, no same-address atomics); only blocks that had tiles signal
++      const int vb = rtr ? lb * 8 + xb : (int)blockIdx.x;
++      if (threadIdx.x == 0 && vb < nact4) {
++        __hip_atomic_store(p.flag_local + 1024 + p.rank * 1024 + vb, E, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++        __hip_atomic_store(p.flag_peer + 1024 + p.rank * 1024 + vb, E, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++      }
++    } else if (threadIdx.x == 0) {
++      __hip_atomic_fetch_add(p.flag_local + 64 + par * 16, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++      __hip_atomic_fetch_add(p.flag_peer + 64 + par * 16, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    }
++  }
++  if (p.stop == 5) { GBAR(); return; }
++
++  // ---------------- S5: wait peer, residual add + rmsnorm + fp8 quant (one block per row, 8 elems per thread)
++  {
++    bool waited = false;
++    const int c0 = 8 * threadIdx.x;
++    for (int row = blockIdx.x; row < M; row += nb) {
++      // residual row and post-norm weight do not depend on the peer: load them before the wait
++      const uint4 u2 = *(const uint4*)(p.resid1 + (size_t)row * H + c0);
++      const uint4 wv = *(const uint4*)(p.w_post + c0);
++      if (!waited) {
++        if (threadIdx.x < 64) {
++          if (MK_PRUNE || p.arslot) {
++            // all of this lane's slots polled per round (loads in flight together)
++            for (;;) {
++              bool ok = true;
++#pragma unroll 8
++              for (int j = lane; j < 2 * nact4; j += 64) {
++                const int src = j >= nact4, bb = j - src * nact4;
++                ok &= __hip_atomic_load(p.flag_local + 1024 + src * 1024 + bb, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) >= E;
++              }
++              if (__all(ok)) break;
++              __builtin_amdgcn_s_sleep(1);
++            }
++          } else if (lane == 0)
++            while (__hip_atomic_load(p.flag_local + 64 + par * 16, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < 2u * (unsigned)nb) __builtin_amdgcn_s_sleep(1);
++        }
++        waited = true;
++        __syncthreads();
++      }
++      float y[8];
++      if ((!MK_PRUNE || NT4 == 1) && p.ks4 > 1) {
++        const int ns = 2 * p.ks4;
++        float acc[8];
++#pragma unroll
++        for (int e = 0; e < 8; e++) acc[e] = 0.f;
++#pragma unroll 4
++        for (int sl = 0; sl < ns; sl++) {
++          const int src = sl & 1, kk = sl >> 1;
++          const uint4* fp = (const uint4*)((const float*)(p.recv_local + (size_t)(par * 2 + src) * RSTR) + (size_t)(kk * M + row) * H + c0);
++          const uint4 ua = nt_ld16(fp), ub = nt_ld16(fp + 1);
++          acc[0] += __uint_as_float(ua.x); acc[1] += __uint_as_float(ua.y); acc[2] += __uint_as_float(ua.z); acc[3] += __uint_as_float(ua.w);
++          acc[4] += __uint_as_float(ub.x); acc[5] += __uint_as_float(ub.y); acc[6] += __uint_as_float(ub.z); acc[7] += __uint_as_float(ub.w);
++        }
++        float f2[8];
++        unpack8(u2, f2);
++#pragma unroll
++        for (int e = 0; e < 8; e++) y[e] = rb(rb(acc[e]) + f2[e]);
++      } else {
++        const uint4 u0 = nt_ld16((const uint4*)(p.recv_local + (size_t)(par * 2 + 0) * RSTR + (size_t)row * H + c0));
++        const uint4 u1 = nt_ld16((const uint4*)(p.recv_local + (size_t)(par * 2 + 1) * RSTR + (size_t)row * H + c0));
++        float f0[8], f1[8], f2[8];
++        unpack8(u0, f0); unpack8(u1, f1); unpack8(u2, f2);
++#pragma unroll
++        for (int e = 0; e < 8; e++) y[e] = rb(rb(f0[e] + f1[e]) + f2[e]);
++      }
++      float ss = 0.f;
++#pragma unroll
++      for (int e = 0; e < 8; e++) ss += y[e] * y[e];
++      {
++        uint4 o;
++        o.x = pk(y[0], y[1]); o.y = pk(y[2], y[3]); o.z = pk(y[4], y[5]); o.w = pk(y[6], y[7]);
++        *(uint4*)(p.rout + (size_t)row * H + c0) = o;
++      }
++      ss = wsum(ss);
++      if (lane == 0) lds2[w] = ss;
++      __syncthreads();
++      ss = lds2[0] + lds2[1] + lds2[2] + lds2[3];
++      const float rstd = rsqrtf(ss / H + p.eps);
++      float wf[8];
++      unpack8(wv, wf);
++      float amax = 0.f;
++#pragma unroll
++      for (int e = 0; e < 8; e++) { y[e] = y[e] * rstd * wf[e]; amax = fmaxf(amax, fabsf(y[e])); }
++      amax = wmax(amax);
++      if (lane == 0) lds2[8 + w] = amax;
++      __syncthreads();
++      amax = fmaxf(fmaxf(lds2[8], lds2[9]), fmaxf(lds2[10], lds2[11]));
++      const float sc = fmaxf(amax, 1e-10f) / 240.f;
++      const float inv = 1.f / sc;
++      unsigned outw[2];
++#pragma unroll
++      for (int q = 0; q < 2; q++) {
++        int v = 0;
++        v = __builtin_amdgcn_cvt_pk_fp8_f32(y[4 * q + 0] * inv, y[4 * q + 1] * inv, v, false);
++        v = __builtin_amdgcn_cvt_pk_fp8_f32(y[4 * q + 2] * inv, y[4 * q + 3] * inv, v, true);
++        outw[q] = (unsigned)v;
++      }
++      *(uint2*)(p.q8 + (size_t)row * H + c0) = make_uint2(outw[0], outw[1]);
++      if (threadIdx.x == 0) p.s[row] = sc;
++      __syncthreads();
++    }
++  }
++}
++
++template <int NT4>
++static int occ_blocks() {
++  int nbpc = 0;
++  (void)hipOccupancyMaxActiveBlocksPerMultiprocessor(&nbpc, mega_kernel<NT4>, NTHR, 0);
++  return nbpc;
++}
++
++extern "C" {
++int mk_num_cus() {
++  int dev; hipGetDevice(&dev);
++  hipDeviceProp_t pr; (void)hipGetDeviceProperties(&pr, dev);
++  return pr.multiProcessorCount;
++}
++int mk_occ(int cfg) {
++  if (cfg == 1) return occ_blocks<1>();
++  if (cfg == 2) return occ_blocks<2>();
++  return occ_blocks<4>();
++}
++int mk_alloc_uncached(size_t bytes, void** out) {
++  hipError_t e = hipExtMallocWithFlags(out, bytes, hipDeviceMallocUncached);
++  if (e != hipSuccess) return (int)e;
++  e = hipMemset(*out, 0, bytes);
++  (void)hipDeviceSynchronize();
++  return (int)e;
++}
++int mk_ipc_handle(void* ptr, void* out64) { return (int)hipIpcGetMemHandle((hipIpcMemHandle_t*)out64, ptr); }
++int mk_ipc_open(const void* h64, void** out) {
++  hipIpcMemHandle_t h;
++  memcpy(&h, h64, sizeof(h));
++  return (int)hipIpcOpenMemHandle(out, h, hipIpcMemLazyEnablePeerAccess);
++}
++int mk_launch(const Params* p, int cfg, hipStream_t st) {
++  dim3 grid(p->nblocks), blk(NTHR);
++  if (cfg == 1) hipLaunchKernelGGL(mega_kernel<1>, grid, blk, 0, st, *p);
++  else if (cfg == 2) hipLaunchKernelGGL(mega_kernel<2>, grid, blk, 0, st, *p);
++  else hipLaunchKernelGGL(mega_kernel<4>, grid, blk, 0, st, *p);
++  return (int)hipGetLastError();
++}
++}
+diff --git a/kernel_src/region.py b/kernel_src/region.py
+index 2223727..ca584e7 100644
+--- a/kernel_src/region.py
++++ b/kernel_src/region.py
+@@ -1,69 +1,247 @@
+-"""THE SEAM (the only editable file; helper files may be added under kernel_src/).
+-
+-L3 MegaKernel region "mega attention": one full decode attention block, tensor parallel TP=2, runs once PER RANK
+-(each rank is its own process, one GPU each; aiter distributed state with custom all-reduce is initialised
+-before region() is ever called).  Model: Qwen3-30B-A3B attention: hidden 2048, 32 q heads / 4 kv heads, head_dim 128
+-(per rank: 16 q heads, 2 kv heads), qk-norm, NeoX RoPE, paged bf16 KV cache
+-(page 16), every sequence has CTX = 4096 tokens after this step (4095 cached + the new token at position 4095).
+-
+-Per rank:
+-    resid1 = ctx.x + ctx.resid                       (bf16 [M,2048], residual stream)
+-    xn     = rmsnorm(resid1) * ctx.w_in              (eps 1e-6)
+-    qkv    = xn @ ctx.wqkv.T                         ([M, 2560] = q 16*128 | k 2*128 | v 2*128, this rank's heads)
+-    q, k   = rmsnorm per head (ctx.qw / ctx.kw), then NeoX RoPE at ctx.pos (cos/sin tables in ctx)
+-    write the new k, v of every sequence into the paged cache at slot ctx.slot[i]  (ctx.k / ctx.v, NHD
+-          [nb, 16, 2, 128]; the cache write is part of the contract and is checked)
+-    attn   = softmax(q k^T / sqrt(128)) v over the sequence's 4096 tokens (block table ctx.bt / ctx.tok)
+-    o      = attn.flat @ ctx.wo.T                    ([M,2048] partial sum of this rank)
+-    ar     = all-reduce(o) over the 2 ranks          (LOSSLESS: bf16/fp16/fp32 wire only)
+-    rout   = ar + resid1                             (bf16, new residual stream; output)
+-    q8, s  = per-token dynamic fp8 quant of rmsnorm(rout) * ctx.w_post   (q8 fp8 [M,2048], s fp32 [M,1])
+-region(ctx) must return (q8, s, rout).  It must be CUDA-graph capturable (captured inside aiter's tp
+-graph_capture() context); first calls per buffer set are eager (lazy init may go there).
+-
+-ORIGINAL path below (production-style aiter / hipBLASLt / custom AR). Its device kernels per rank depend on the
+-shape: count them with `python3 scripts/task_runner.py kernels --ms 64`.
++"""THE SEAM. One-launch persistent megakernel version of the TP=2 Qwen3-30B-A3B decode attention block.
++
++Per rank, region(ctx) issues ONE device launch (mega_attn.hip:mega_kernel): add+RMSNorm+QKV GEMM, q/k-norm+RoPE,
++KV-slot write, split-KV attention + combine, o_proj, in-kernel cross-rank all-reduce through IPC buffers (bf16 wire,
++device-side epoch), add+RMSNorm+fp8 quant; stages separated by device-scope grid barriers.
++Lazy init (JIT build with hipcc, uncached IPC buffers, peer handle exchange) happens on the first eager call.
+ """
++import ctypes
++import hashlib
++import math
++import os
++import subprocess
++
+ import torch
+-import torch.nn.functional as F
+-import aiter
+-from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+ 
+-PART = 256
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_SRC = os.path.join(_HERE, "mega_attn.hip")
++_ST = {}
++# tuning knobs (module attrs; the in-process bench overrides them per arm)
++STOP = int(os.environ.get("MK_STOP", "0"))
++SOVR = {}
++NT1 = {}
++ARSLOT = 1
++AH2 = {8: 1}  # m -> (default 2) 1: both-kv-head wave tasks, 2: one-head wave tasks (attn_task3), 0: legacy one-head
++DBG = {64: 131072 | 262144 | 16777216 | 67108864 | 134217728 | 1073741824, 256: 16}  # 1073741824 NOINV: no L2 invalidate after the o_proj row-tile wait (kernel start already invalidated L2); 67108864 RTC: per-row-tile completion counters (write-through attn) replace the post-attention grid barrier, qacc re-zero moves into o_proj; 134217728 RTR: o_proj items on the highest local blocks; attn_task3 flags: 16 fused combine (m256); m64: 131072 block combine of 4 splits in LDS, 262144 last block of (b, h) does the final combine (no combine stage / barrier), 16777216 o_proj with row-contiguous loads staged through LDS; 65536 bf16 split partials (old m64), 524288 o_proj 8-step load batches, 2097152 wo warm-up at the attention tail; MK_DBG-only: 1 constant q, 2 KV loads only
++AMAP = {64: 2, 256: 2}  # attn_task3 task order: 1 block-major (4 consecutive tasks per block), 0 wave-major
++S3 = {8: 64, 64: 16, 256: 4}  # m -> splits for AH2 == 2
++XMAP = 1
++CFGO = {}  # m -> o_proj column tile config (NT4 = 1, 2, 4)
++PF = {}  # m -> KV prefetch one page ahead in attention (default 1)
++GP = {8: 2, 64: 60, 256: 4}  # m -> bit0: pipelined qkv GEMM (slower), bit1: pipelined o_proj GEMM (helps m8 only; default 0)
++KS4 = {}
++KSOVR = {64: 7, 256: 4}  # m64 7: S1a K slices of 5,5,5,5,4,4,4 chunks -> 35 items per XCD on 38 CUs (no CU runs two)
++FUSE = {8: 0}  # m -> fused q/k epilogue in attention (default 1 for m > 16)
++ONB = {}  # m -> active o_proj blocks per XCD (orm path, 0 = all)
++ORM = {256: 2}  # m -> o_proj row tiles per item (1, or 2 at cfg 4: 32-row tiles, W re-read half as often; m256 -1 %)
++KVPF = {64: 0x10000 + 40 * 256 + 1}  # m -> KV warm-up during S1a: P | 16*nt | (first S1a-idle local block << 8) | 0x10000: idle attention waves warm the XCD's wo tiles
++BARMODE = int(os.environ.get("MK_BARMODE", "35"))   # m -> splits
+ 
++_PTRS = ["x", "resid", "w_in", "wqkv", "qw", "kw", "cosb", "sinb", "wo", "w_post", "pos", "slot", "bt",
++         "kc", "vc", "qn", "resid1", "attn", "rout", "q8", "s", "qkvp", "ssp", "part", "ml",
++         "recv_local", "recv_peer", "flag_local", "flag_peer", "bar", "epoch"]
+ 
+-def region(ctx):
+-    hq, hkv, d, eps = ctx["hq"], ctx["hkv"], ctx["d"], ctx["eps"]
++
++class Params(ctypes.Structure):
++    _fields_ = [(n, ctypes.c_void_p) for n in _PTRS] + [
++        ("M", ctypes.c_int), ("rank", ctypes.c_int), ("nblocks", ctypes.c_int), ("ks1", ctypes.c_int),
++        ("S", ctypes.c_int), ("scale_log2", ctypes.c_float), ("eps", ctypes.c_float), ("stop", ctypes.c_int), ("barmode", ctypes.c_int), ("fuse", ctypes.c_int), ("nt1", ctypes.c_int), ("arslot", ctypes.c_int), ("ks4", ctypes.c_int), ("ah2", ctypes.c_int), ("xmap", ctypes.c_int), ("gp", ctypes.c_int), ("pf", ctypes.c_int), ("slots", ctypes.c_void_p), ("amap", ctypes.c_int), ("dbg", ctypes.c_int), ("qacc", ctypes.c_void_p), ("acnt", ctypes.c_void_p), ("onb", ctypes.c_int), ("orm", ctypes.c_int), ("kvpf", ctypes.c_int)]
++
++
++def _apply_env_overrides():
++    # debug/tuning only: MK_OVR='{"PF": {"256": 1}}' overrides module knobs (dict keys that are digits -> int)
++    import json
++    o = os.environ.get("MK_OVR")
++    if not o:
++        return
++    for k, v in json.loads(o).items():
++        if isinstance(v, dict):
++            v = {(int(a) if str(a).isdigit() else a): b for a, b in v.items()}
++        globals()[k] = v
++
++
++_apply_env_overrides()
++
++
++def _build():
++    with open(_SRC, "rb") as f:
++        src = f.read()
++    hsh = hashlib.sha1(src).hexdigest()[:16]
++    bdir = os.path.join(os.path.dirname(_HERE), "build")
++    os.makedirs(bdir, exist_ok=True)
++    so = os.path.join(bdir, f"mega_attn_{hsh}.so")
++    if not os.path.exists(so):
++        tmp = so + f".tmp{os.getpid()}"
++        cmd = ["/opt/rocm/bin/hipcc", "-O3", "-std=c++17", "-shared", "-fPIC", "--offload-arch=gfx942",
++               "-munsafe-fp-atomics", _SRC, "-o", tmp]
++        r = subprocess.run(cmd, capture_output=True, text=True)
++        if r.returncode != 0:
++            raise RuntimeError("hipcc failed:\n" + r.stderr[-4000:])
++        os.replace(tmp, so)
++    lib = ctypes.CDLL(so)
++    lib.mk_launch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
++    lib.mk_alloc_uncached.argtypes = [ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p)]
++    lib.mk_ipc_handle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
++    lib.mk_ipc_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
++    return lib
++
++
++RECV_BYTES = 2 * 2 * 1024 * 2048 * 2
++FLAG_BYTES = 16384
++MAXTASK = 4096
++
++
++def _init(ctx):
++    import torch.distributed as dist
++    from aiter.dist.parallel_state import get_tp_group
++    lib = _build()
++    rank = int(ctx["rank"])
++    # comm buffer (IPC-exported, uncached): [flags 4 KiB][recv]
++    comm = ctypes.c_void_p()
++    rc = lib.mk_alloc_uncached(FLAG_BYTES + RECV_BYTES, ctypes.byref(comm))
++    assert rc == 0, f"uncached alloc failed {rc}"
++    loct = torch.zeros(65536 * 6 // 8, dtype=torch.int64, device="cuda")
++    loc = ctypes.c_void_p(loct.data_ptr())
++    h = (ctypes.c_char * 64)()
++    rc = lib.mk_ipc_handle(comm, h)
++    assert rc == 0, f"ipc handle failed {rc}"
++    hs = [None] * dist.get_world_size(get_tp_group().cpu_group)
++    dist.all_gather_object(hs, bytes(h.raw), group=get_tp_group().cpu_group)
++    peer = 1 - rank
++    ph = (ctypes.c_char * 64).from_buffer_copy(hs[peer])
++    pptr = ctypes.c_void_p()
++    rc = lib.mk_ipc_open(ph, ctypes.byref(pptr))
++    assert rc == 0, f"ipc open failed {rc}"
++    cus = lib.mk_num_cus()
++    nbl = {}
++    for cfg in (1, 2, 4):
++        nbl[cfg] = cus * max(1, min(2, lib.mk_occ(cfg)))
++        assert nbl[cfg] % 8 == 0
++    dev = torch.device("cuda")
++    _ST.update(
++        lib=lib, comm=comm, loc=loc, loct=loct, peer=pptr, rank=rank, nbl=nbl,
++        qkvp=torch.empty(4 * 256 * 2560, dtype=torch.float32, device=dev),
++        ssp=torch.empty(16 * 256, dtype=torch.float32, device=dev),
++        qacc=torch.zeros(256 * 2560, dtype=torch.float32, device=dev),
++        acnt=torch.zeros(1024, dtype=torch.int32, device=dev),
++        part=torch.empty(MAXTASK * 16 * 128, dtype=torch.float32, device=dev),
++        ml=torch.empty(MAXTASK * 32, dtype=torch.float32, device=dev),
++        cache={})
++    dist.barrier(group=get_tp_group().cpu_group)
++
++
++def _cfg(m):
++    if m <= 16:
++        return 1, 4
++    if m <= 64:
++        return 2, 2
++    return 4, 1
++
++
++def _splits(m, nwaves):
++    s = 1
++    while s < 128 and 2 * m * (2 * s) <= nwaves:
++        s *= 2
++    return s
++
++
++def _params(ctx):
++    key = (ctx["x"].data_ptr(), ctx["k"].data_ptr(), ctx["q8"].data_ptr(), ctx["x"].shape[0], STOP,
++           tuple(sorted(SOVR.items())), BARMODE, str(FUSE), ARSLOT, str(AH2), str(AMAP), str(DBG), str(S3), XMAP, str(GP), str(PF), str(CFGO), tuple(sorted(KS4.items())), tuple(sorted(NT1.items())), tuple(sorted(KSOVR.items())), str(KVPF), str(ORM), str(ONB))
++    c = _ST["cache"].get(key)
++    if c is not None:
++        return c
+     m = ctx["x"].shape[0]
+-    # 1: residual add + input RMSNorm
+-    aiter.rmsnorm2d_fwd_with_add(ctx["xn"], ctx["x"], ctx["resid"], ctx["resid1"], ctx["w_in"], eps)
+-    # 2: QKV GEMM (hipBLASLt via torch)
+-    qkv = F.linear(ctx["xn"], ctx["wqkv"])
+-    q = qkv[:, :hq * d].unflatten(1, (hq, d))
+-    k = qkv[:, hq * d:(hq + hkv) * d].unflatten(1, (hkv, d))
+-    v = qkv[:, (hq + hkv) * d:].unflatten(1, (hkv, d))
+-    qn, kn = ctx["qn"], ctx["kn"]
+-    qn.copy_(q)
+-    kn.copy_(k)
+-    # 3-4: per-head RMSNorm of q and k
+-    aiter.rmsnorm(qn.view(-1, d), qn.view(-1, d), ctx["qw"], eps)
+-    aiter.rmsnorm(kn.view(-1, d), kn.view(-1, d), ctx["kw"], eps)
+-    # 5: NeoX RoPE on q and k
+-    aiter.rope_cached_positions_2c_fwd_inplace(
+-        qn.view(1, m, hq, d), kn.view(1, m, hkv, d), ctx["cos4"], ctx["sin4"], ctx["pos"].view(1, m), 0, True, False)
+-    # 6: write new k, v into the paged NHD cache
+-    aiter.reshape_and_cache_flash(kn, v, ctx["k"], ctx["v"], ctx["slot"], "auto", ctx["one"], ctx["one"])
+-    # 7-8: paged decode attention, split-KV partials + reduce
+-    P = ctx["ctx_len"] // PART
+-    aiter.paged_attention_ragged(
+-        ctx["attn"], ctx["ws"], qn,
+-        ctx["k"].view(-1, 1, hkv, d), ctx["v"].view(-1, 1, hkv, d), ctx["scale"],
+-        ctx["kv_indptr"], ctx["tok"], ctx["last"], 1, P, None, "auto", "NHD", 0.0,
+-        ctx["one"], ctx["one"], None, PART, 1)
+-    # 9: o_proj GEMM (this rank's partial sum)
+-    o = F.linear(ctx["attn"].view(m, hq * d), ctx["wo"])
+-    # 10: TP all-reduce (aiter dispatcher: custom all-reduce)
+-    ar = tensor_model_parallel_all_reduce(o)
+-    # 11: residual add + post-attention RMSNorm + per-token fp8 quant
+-    aiter.add_rmsnorm_quant(ctx["q8"], ar, ctx["resid1"], ctx["rout"], ctx["s"], ctx["w_post"], eps)
++    assert m <= 256
++    cfg = CFGO.get(m) or _cfg(m)[0]
++    nb = _ST["nbl"][cfg]
++    ah2 = AH2.get(m, 2) if isinstance(AH2, dict) else int(AH2)
++    if ah2 == 2:
++        S = SOVR.get(m) or S3.get(m) or _splits(m, nb * 4)
++        assert 2 * m * S <= 2 * MAXTASK and 2 <= S <= 128
++    else:
++        S = SOVR.get(m) or (64 if (ah2 and m <= 16) else _splits(m, nb * 4))
++        assert (1 if ah2 else 2) * m * S <= MAXTASK and 2 <= S <= 128
++    p = Params()
++    comm = _ST["comm"].value
++    peer = _ST["peer"].value
++    loc = _ST["loc"].value
++    vals = dict(x=ctx["x"], resid=ctx["resid"], w_in=ctx["w_in"], wqkv=ctx["wqkv"], qw=ctx["qw"], kw=ctx["kw"],
++                cosb=ctx["cos"], sinb=ctx["sin"], wo=ctx["wo"], w_post=ctx["w_post"], pos=ctx["pos"],
++                slot=ctx["slot"], bt=ctx["bt"], kc=ctx["k"], vc=ctx["v"], qn=ctx["qn"], resid1=ctx["resid1"],
++                attn=ctx["attn"], rout=ctx["rout"], q8=ctx["q8"], s=ctx["s"], qkvp=_ST["qkvp"], ssp=_ST["ssp"], qacc=_ST["qacc"], acnt=_ST["acnt"],
++                part=_ST["part"], ml=_ST["ml"])
++    for n, t in vals.items():
++        assert t.is_contiguous(), n
++        setattr(p, n, t.data_ptr())
++    p.recv_local = comm + FLAG_BYTES
++    p.recv_peer = peer + FLAG_BYTES
++    p.flag_local = comm
++    p.flag_peer = peer
++    p.bar = loc + 4096 * cfg
++    p.epoch = loc
++    p.M = m
++    p.rank = _ST["rank"]
++    p.nblocks = nb
++    p.S = S
++    p.scale_log2 = float(ctx["scale"]) * 1.4426950408889634
++    p.eps = float(ctx["eps"])
++    p.stop = STOP
++    p.barmode = BARMODE
++    p.arslot = ARSLOT
++    p.ah2 = ah2
++    p.dbg = DBG.get(m, 0) if isinstance(DBG, dict) else int(DBG)
++    p.amap = AMAP.get(m, 1) if isinstance(AMAP, dict) else int(AMAP)
++    if p.dbg & 131072:
++        assert cfg == 2 and S % 4 == 0 and (m & 7) == 0 and 2 * m * (S // 4) <= 512, "block combine: cfg 2, 4 splits per block"
++    if p.dbg & 67108864:
++        assert cfg == 2 and XMAP and (p.dbg & 262144), "RTC: cfg 2, xmap, last-block combine"
++    if p.dbg & 16:
++        assert p.amap == 2 and ah2 == 2 and S <= 16 and m % 8 == 0, "fused combine needs the XCD-local task map"
++    p.xmap = XMAP
++    p.gp = GP.get(m, 0) if isinstance(GP, dict) else int(GP)
++    p.pf = PF.get(m, 1) if isinstance(PF, dict) else int(PF)
++    p.ks4 = KS4.get(m, 2 if m <= 16 else 1)
++    assert p.ks4 == 1 or p.ks4 * m <= 512
++    p.fuse = FUSE.get(m, 0 if m <= 16 else 1) if isinstance(FUSE, dict) else int(FUSE)
++    nt1d, ks1d = (2, 4) if m <= 16 else (4, 2)
++    p.nt1 = NT1.get(m, nt1d)
++    p.ks1 = KSOVR.get(m, ks1d)
++    if p.gp & 32:
++        assert (p.gp & 12) == 12 and p.ks1 in (7, 8), "s1a_big ALL needs ks 8 (kspan 256) or 7 (5/4 chunks)"
++    if p.gp & 16:
++        assert (p.gp & 12) == 12 and ah2 == 2 and p.fuse == 1, "qacc atomics need s1a_big<1> + fused attn_task3"
++    assert p.ks1 * ((m + 15) // 16) * 16 <= (4096 if p.gp & 16 else 1024)
++    # mega_attn.hip MK_PRUNE: each instantiation compiles one path only
++    assert BARMODE == 35 and ARSLOT == 1 and STOP not in (9,) and STOP < 100, "pruned build: flag barrier 35, epoch slots, no debug stops"
++    if cfg != 1:
++        assert p.ks4 == 1, "pruned cfg 2/4: o_proj without split-K"
++    if cfg == 2:
++        assert p.amap == 2, "pruned cfg 2: XCD-local combine"
++    if cfg == 1:
++        assert ah2 == 1 and not (p.gp & 4) and p.nt1 == 2, "pruned cfg 1 path: attn_task2, s1a<2>"
++    elif cfg == 2:
++        assert ah2 == 2 and (p.gp & 44) == 44 and (m & 7) == 0, "pruned cfg 2 path: s1a_big<1, ALL>, attn_task3"
++    else:
++        assert ah2 == 2 and (p.gp & 12) == 4 and (m & 7) == 0 and not (p.gp & 2), "pruned cfg 4 path: s1a_big<2>, attn_task3"
++    p.kvpf = KVPF.get(m, 0)
++    p.orm = ORM.get(m, 1)
++    p.onb = ONB.get(m, 0)
++    assert p.orm in (1, 2) and (p.orm == 1 or cfg == 4)
++    if p.kvpf:
++        assert cfg == 2 and p.amap == 2 and 256 % S == 0 and (m & 7) == 0
++    p.slots = loc + 65536 * (1 + cfg // 2) + 16384
++    c = (p, cfg, vals)
++    _ST["cache"][key] = c
++    return c
++
++
++def region(ctx):
++    if "lib" not in _ST:
++        _init(ctx)
++    p, cfg, _ = _params(ctx)
++    st = torch.cuda.current_stream().cuda_stream
++    rc = _ST["lib"].mk_launch(ctypes.byref(p), cfg, ctypes.c_void_p(st))
++    if rc != 0:
++        raise RuntimeError(f"mega_kernel launch failed: {rc}")
+     return ctx["q8"], ctx["s"], ctx["rout"]

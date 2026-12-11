@@ -1,0 +1,2264 @@
+diff --git a/kernel_src/fl_build.py b/kernel_src/fl_build.py
+new file mode 100644
+index 0000000..a42799d
+--- /dev/null
++++ b/kernel_src/fl_build.py
+@@ -0,0 +1,14 @@
++import os
++from torch.utils.cpp_extension import load
++
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_mod = None
++
++
++def ops():
++    global _mod
++    if _mod is None:
++        os.environ.setdefault("PYTORCH_ROCM_ARCH", "gfx942")
++        _mod = load(name="fl_ops", sources=[os.path.join(_HERE, "fl_ops.hip")],
++                    extra_cuda_cflags=["-O3", "--offload-arch=gfx942"], verbose=False)
++    return _mod
+diff --git a/kernel_src/fl_ops.hip b/kernel_src/fl_ops.hip
+new file mode 100644
+index 0000000..5ffd13b
+--- /dev/null
++++ b/kernel_src/fl_ops.hip
+@@ -0,0 +1,993 @@
++// fast_ladder helper kernels (gfx942). Sub-kernels meant to be reusable as megakernel phases.
++#include <torch/extension.h>
++#include <hip/hip_runtime.h>
++#include <hip/hip_bf16.h>
++#include <ATen/hip/HIPContext.h>
++
++typedef __hip_bfloat16 bf16;
++
++__device__ __forceinline__ float b2f(bf16 x) { return __bfloat162float(x); }
++__device__ __forceinline__ bf16 f2b(float x) { return __float2bfloat16(x); }
++__device__ __forceinline__ float rbf(float x) { return __bfloat162float(__float2bfloat16(x)); }
++
++__device__ __forceinline__ float wave_sum(float v) {
++#pragma unroll
++  for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
++  return v;
++}
++
++// Phase "qkv epilogue": per (token, head) one wave of 64 lanes; lane t owns elements t and t+64 (NeoX pair).
++// q heads [0,HQ): rmsnorm(qw) -> rope -> qn.   k heads [HQ,HQ+HKV): rmsnorm(kw) -> rope -> k cache at slot.
++// v heads: copy to v cache at slot.
++template <int HQ, int HKV>
++__global__ __launch_bounds__(256) void qkv_epilogue_kernel(
++    const bf16* __restrict__ qkv, const bf16* __restrict__ qw, const bf16* __restrict__ kw,
++    const bf16* __restrict__ cosT, const bf16* __restrict__ sinT, const int64_t* __restrict__ pos,
++    const int64_t* __restrict__ slot, bf16* __restrict__ kc, bf16* __restrict__ vc, bf16* __restrict__ qn,
++    float eps) {
++  constexpr int D = 128, NH = HQ + 2 * HKV;
++  const int tok = blockIdx.x;
++  const int h = blockIdx.y * 4 + (threadIdx.x >> 6);
++  const int t = threadIdx.x & 63;
++  if (h >= NH) return;
++  const bf16* src = qkv + (size_t)tok * NH * D + h * D;
++  float x1 = b2f(src[t]), x2 = b2f(src[t + 64]);
++  const int64_t sl = slot[tok];
++  if (h >= HQ + HKV) {
++    bf16* dst = vc + (size_t)sl * HKV * D + (h - HQ - HKV) * D;
++    dst[t] = src[t];
++    dst[t + 64] = src[t + 64];
++    return;
++  }
++  const bf16* w = h < HQ ? qw : kw;
++  float ss = wave_sum(x1 * x1 + x2 * x2);
++  float r = rsqrtf(ss * (1.0f / D) + eps);
++  float n1 = rbf(x1 * r * b2f(w[t]));
++  float n2 = rbf(x2 * r * b2f(w[t + 64]));
++  const int64_t p = pos[tok];
++  float c = b2f(cosT[p * 64 + t]), s = b2f(sinT[p * 64 + t]);
++  float o1 = n1 * c - n2 * s;
++  float o2 = n2 * c + n1 * s;
++  bf16* dst;
++  if (h < HQ) dst = qn + (size_t)tok * HQ * D + h * D;
++  else dst = kc + (size_t)sl * HKV * D + (h - HQ) * D;
++  dst[t] = f2b(o1);
++  dst[t + 64] = f2b(o2);
++}
++
++void qkv_epilogue(torch::Tensor qkv, torch::Tensor qw, torch::Tensor kw, torch::Tensor cosT, torch::Tensor sinT,
++                  torch::Tensor pos, torch::Tensor slot, torch::Tensor kc, torch::Tensor vc, torch::Tensor qn,
++                  double eps) {
++  const int m = qkv.size(0);
++  TORCH_CHECK(qkv.size(1) == (16 + 4) * 128 && qkv.stride(1) == 1 && qkv.stride(0) == qkv.size(1));
++  dim3 grid(m, 5), block(256);
++  auto st = at::hip::getCurrentHIPStream();
++  hipLaunchKernelGGL((qkv_epilogue_kernel<16, 2>), grid, block, 0, st,
++                     (const bf16*)qkv.data_ptr(), (const bf16*)qw.data_ptr(), (const bf16*)kw.data_ptr(),
++                     (const bf16*)cosT.data_ptr(), (const bf16*)sinT.data_ptr(), pos.data_ptr<int64_t>(),
++                     slot.data_ptr<int64_t>(), (bf16*)kc.data_ptr(), (bf16*)vc.data_ptr(), (bf16*)qn.data_ptr(),
++                     (float)eps);
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// Phase "AR epilogue": one-shot lossless (bf16 wire) all-reduce over IPC uncached buffers + residual add + RMSNorm
++// + per-token dynamic fp8 (e4m3fnuz) quant.  One block per token row.  Per-row monotone flags (one per rank):
++// the block bumps its own flag after publishing its row (parity buffer = flag&1), then waits until every rank's
++// flag for that row reached the same value.  Replay safe: no counters to reset.
++typedef unsigned u4v __attribute__((ext_vector_type(4)));
++union V16 { u4v u; unsigned short e[8]; };
++__device__ __forceinline__ float us2f(unsigned short u) { return __uint_as_float(((unsigned)u) << 16); }
++__device__ __forceinline__ unsigned short f2us(float f) {
++  unsigned u = __float_as_uint(f);
++  u += 0x7fffu + ((u >> 16) & 1u);
++  return (unsigned short)(u >> 16);
++}
++__device__ __forceinline__ float rbf2(float f) { return us2f(f2us(f)); }
++__device__ __forceinline__ float wave_max(float v) {
++#pragma unroll
++  for (int o = 32; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 64));
++  return v;
++}
++
++#define AR_H 5120
++#define AR_NT 320
++#define AR_MAXM 256
++struct ArPtrs { unsigned* flag[4]; unsigned short* buf[4]; };
++
++__global__ __launch_bounds__(AR_NT) void ar_norm_quant_kernel(
++    const unsigned short* __restrict__ o, const unsigned short* __restrict__ resid1,
++    const unsigned short* __restrict__ w, unsigned short* __restrict__ rout, uint8_t* __restrict__ q8,
++    float* __restrict__ s, ArPtrs P, int rank, float eps) {
++  constexpr int NC = AR_H / 8 / AR_NT;  // 2 chunks of 8 per thread
++  const int row = blockIdx.x, tid = threadIdx.x;
++  __shared__ unsigned s_new;
++  __shared__ float red[AR_NT / 64];
++  // push model: my row goes into every peer's buf[par][rank][row]; peers' flag[rank][row] (in their memory) is set.
++  // flags (local array, per rank): flag[src * AR_MAXM + row]
++  if (tid == 0) s_new = __hip_atomic_load(P.flag[rank] + rank * AR_MAXM + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) + 1u;
++  V16 mine[NC];
++#pragma unroll
++  for (int j = 0; j < NC; j++) mine[j].u = *(const u4v*)(o + (size_t)row * AR_H + (tid + j * AR_NT) * 8);
++  __syncthreads();
++  const unsigned nw = s_new;
++  const size_t pbase = (size_t)(nw & 1u) * 4 * AR_MAXM * AR_H;
++  const size_t woff = pbase + ((size_t)rank * AR_MAXM + row) * AR_H;
++#pragma unroll
++  for (int r = 1; r < 4; r++) {
++    const int dst = (rank + r) & 3;
++#pragma unroll
++    for (int j = 0; j < NC; j++)
++      __builtin_nontemporal_store(mine[j].u, (u4v*)(P.buf[dst] + woff + (tid + j * AR_NT) * 8));
++  }
++  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
++  __syncthreads();
++  if (tid < 4) __hip_atomic_store(P.flag[tid] + rank * AR_MAXM + row, nw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  if (tid < 4 && tid != rank) {
++    while (__hip_atomic_load(P.flag[rank] + tid * AR_MAXM + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < nw)
++      __builtin_amdgcn_s_sleep(1);
++  }
++  __syncthreads();
++  float a[NC][8];
++#pragma unroll
++  for (int j = 0; j < NC; j++)
++#pragma unroll
++    for (int e = 0; e < 8; e++) a[j][e] = 0.f;
++#pragma unroll
++  for (int r = 0; r < 4; r++) {
++#pragma unroll
++    for (int j = 0; j < NC; j++) {
++      V16 v;
++      if (r == rank) v = mine[j];
++      else v.u = __builtin_nontemporal_load((const u4v*)(P.buf[rank] + pbase + ((size_t)r * AR_MAXM + row) * AR_H + (tid + j * AR_NT) * 8));
++#pragma unroll
++      for (int e = 0; e < 8; e++) a[j][e] += us2f(v.e[e]);
++    }
++  }
++  float ss = 0.f;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const int c = (tid + j * AR_NT) * 8;
++    V16 rs, ro;
++    rs.u = *(const u4v*)(resid1 + (size_t)row * AR_H + c);
++#pragma unroll
++    for (int e = 0; e < 8; e++) {
++      float rv = rbf2(rbf2(a[j][e]) + us2f(rs.e[e]));
++      ro.e[e] = f2us(rv);
++      a[j][e] = rv;
++      ss += rv * rv;
++    }
++    *(u4v*)(rout + (size_t)row * AR_H + c) = ro.u;
++  }
++  ss = wave_sum(ss);
++  if ((tid & 63) == 0) red[tid >> 6] = ss;
++  __syncthreads();
++  float tot = 0.f;
++#pragma unroll
++  for (int i = 0; i < AR_NT / 64; i++) tot += red[i];
++  const float rsn = rsqrtf(tot / AR_H + eps);
++  float am = 0.f;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    V16 wv;
++    wv.u = *(const u4v*)(w + (tid + j * AR_NT) * 8);
++#pragma unroll
++    for (int e = 0; e < 8; e++) { a[j][e] = a[j][e] * rsn * us2f(wv.e[e]); am = fmaxf(am, fabsf(a[j][e])); }
++  }
++  am = wave_max(am);
++  __syncthreads();
++  if ((tid & 63) == 0) red[tid >> 6] = am;
++  __syncthreads();
++  am = 0.f;
++#pragma unroll
++  for (int i = 0; i < AR_NT / 64; i++) am = fmaxf(am, red[i]);
++  const float sc = fmaxf(am, 1e-12f) / 240.f;
++  const float isc = 1.f / sc;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    float t[8];
++#pragma unroll
++    for (int e = 0; e < 8; e++) t[e] = fminf(fmaxf(a[j][e] * isc, -240.f), 240.f);
++    unsigned lo = 0, hi = 0;
++    lo = __builtin_amdgcn_cvt_pk_fp8_f32(t[0], t[1], lo, false);
++    lo = __builtin_amdgcn_cvt_pk_fp8_f32(t[2], t[3], lo, true);
++    hi = __builtin_amdgcn_cvt_pk_fp8_f32(t[4], t[5], hi, false);
++    hi = __builtin_amdgcn_cvt_pk_fp8_f32(t[6], t[7], hi, true);
++    *(uint2*)(q8 + (size_t)row * AR_H + (tid + j * AR_NT) * 8) = make_uint2(lo, hi);
++  }
++  if (tid == 0) s[row] = sc;
++}
++
++void ar_norm_quant(torch::Tensor o, torch::Tensor resid1, torch::Tensor w, torch::Tensor rout, torch::Tensor q8,
++                   torch::Tensor s, std::vector<int64_t> flags, std::vector<int64_t> bufs, int64_t rank, double eps) {
++  const int m = o.size(0);
++  TORCH_CHECK(o.size(1) == AR_H && m <= AR_MAXM && o.is_contiguous());
++  ArPtrs P;
++  for (int r = 0; r < 4; r++) { P.flag[r] = (unsigned*)flags[r]; P.buf[r] = (unsigned short*)bufs[r]; }
++  auto st = at::hip::getCurrentHIPStream();
++  hipLaunchKernelGGL(ar_norm_quant_kernel, dim3(m), dim3(AR_NT), 0, st, (const unsigned short*)o.data_ptr(),
++                     (const unsigned short*)resid1.data_ptr(), (const unsigned short*)w.data_ptr(),
++                     (unsigned short*)rout.data_ptr(), (uint8_t*)q8.data_ptr(), s.data_ptr<float>(), P, (int)rank,
++                     (float)eps);
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// Phase "AR epilogue" v2: TWO-SHOT lossless all-reduce in ONE launch (push model) + residual add + RMSNorm + fp8 quant.
++// One block per row; row owner = row & 3.  Non-owner ranks push their bf16 partial row into the owner's RS slot
++// (rs[owner][src][row]) and raise rsflag; the owner sums the 4 partials (fp32, rank order), rounds to bf16, pushes the
++// bf16 sum into every peer's ag[row] and raises agflag; every rank then adds its own resid1, norms and quantises.
++// Per xGMI link this moves M/2 rows instead of M (one-shot).  flags per rank (u32): rsflag[4*256] | agflag[256] |
++// epoch[256] (local per-row call counter).  Replay safe: monotone epochs, no resets.
++#define AR2_AGF 1024
++#define AR2_EPO 1280
++struct Ar2Ptrs { unsigned* flag[4]; unsigned short* rs[4]; unsigned short* ag[4]; };
++
++template <int NT>
++__global__ __launch_bounds__(NT) void ar2_norm_quant_kernel(
++    const unsigned short* __restrict__ o, const unsigned short* __restrict__ resid1,
++    const unsigned short* __restrict__ w, unsigned short* __restrict__ rout, uint8_t* __restrict__ q8,
++    float* __restrict__ s, Ar2Ptrs P, int rank, float eps, int osh) {
++  constexpr int NC = AR_H / 8 / NT;
++  static_assert(NC * NT * 8 == AR_H, "NT must divide 640");
++  const int row = blockIdx.x, tid = threadIdx.x;
++  const bool sysfence = (osh & 32) != 0;   // system release fence (L2 writeback) before the flag; else s_waitcnt drain
++  osh &= 31;
++  const bool nocomm = osh >= 16;   // timing probe only (wrong results): no cross-rank traffic
++  const int owner = nocomm ? rank : (row >> osh) & 3;
++  __shared__ unsigned s_new;
++  __shared__ float red[NT / 64];
++  if (tid == 0) s_new = __hip_atomic_load(P.flag[rank] + AR2_EPO + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) + 1u;
++  V16 mine[NC];
++#pragma unroll
++  for (int j = 0; j < NC; j++) mine[j].u = *(const u4v*)(o + (size_t)row * AR_H + (tid + j * NT) * 8);
++  V16 rsv[NC], wpv[NC];
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    rsv[j].u = *(const u4v*)(resid1 + (size_t)row * AR_H + (tid + j * NT) * 8);
++    wpv[j].u = *(const u4v*)(w + (tid + j * NT) * 8);
++  }
++  __syncthreads();
++  const unsigned nw = s_new;
++  float a[NC][8];
++  if (owner != rank) {
++    const size_t woff = ((size_t)rank * AR_MAXM + row) * AR_H;
++#pragma unroll
++    for (int j = 0; j < NC; j++)
++      __builtin_nontemporal_store(mine[j].u, (u4v*)(P.rs[owner] + woff + (tid + j * NT) * 8));
++    if (sysfence) __builtin_amdgcn_fence(__ATOMIC_RELEASE, ""); else { asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory"); __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); }
++    __syncthreads();
++    if (tid == 0) {
++      __hip_atomic_store(P.flag[owner] + rank * AR_MAXM + row, nw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++      while (__hip_atomic_load(P.flag[rank] + AR2_AGF + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < nw)
++        __builtin_amdgcn_s_sleep(1);
++    }
++    __syncthreads();
++#pragma unroll
++    for (int j = 0; j < NC; j++) {
++      V16 v;
++      v.u = __builtin_nontemporal_load((const u4v*)(P.ag[rank] + (size_t)row * AR_H + (tid + j * NT) * 8));
++#pragma unroll
++      for (int e = 0; e < 8; e++) a[j][e] = us2f(v.e[e]);
++    }
++  } else {
++    if (tid < 4 && tid != rank && !nocomm) {
++      while (__hip_atomic_load(P.flag[rank] + tid * AR_MAXM + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < nw)
++        __builtin_amdgcn_s_sleep(1);
++    }
++    __syncthreads();
++#pragma unroll
++    for (int j = 0; j < NC; j++)
++#pragma unroll
++      for (int e = 0; e < 8; e++) a[j][e] = 0.f;
++#pragma unroll
++    for (int r = 0; r < 4; r++) {
++#pragma unroll
++      for (int j = 0; j < NC; j++) {
++        V16 v;
++        if (r == rank || nocomm) v = mine[j];
++        else v.u = __builtin_nontemporal_load((const u4v*)(P.rs[rank] + ((size_t)r * AR_MAXM + row) * AR_H + (tid + j * NT) * 8));
++#pragma unroll
++        for (int e = 0; e < 8; e++) a[j][e] += us2f(v.e[e]);
++      }
++    }
++    V16 sb[NC];
++#pragma unroll
++    for (int j = 0; j < NC; j++)
++#pragma unroll
++      for (int e = 0; e < 8; e++) { sb[j].e[e] = f2us(a[j][e]); a[j][e] = us2f(sb[j].e[e]); }
++#pragma unroll
++    for (int r = 1; r < 4; r++) {
++      const int dst = (rank + r) & 3;
++      if (nocomm) break;
++#pragma unroll
++      for (int j = 0; j < NC; j++)
++        __builtin_nontemporal_store(sb[j].u, (u4v*)(P.ag[dst] + (size_t)row * AR_H + (tid + j * NT) * 8));
++    }
++    if (sysfence) __builtin_amdgcn_fence(__ATOMIC_RELEASE, ""); else { asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory"); __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); }
++    __syncthreads();
++    if (tid < 4 && tid != rank && !nocomm) __hip_atomic_store(P.flag[tid] + AR2_AGF + row, nw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  }
++  if (tid == 0) __hip_atomic_store(P.flag[rank] + AR2_EPO + row, nw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  float ss = 0.f;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const int c = (tid + j * NT) * 8;
++    V16 ro;
++    const V16 rs = rsv[j];
++#pragma unroll
++    for (int e = 0; e < 8; e++) {
++      float rv = rbf2(a[j][e] + us2f(rs.e[e]));
++      ro.e[e] = f2us(rv);
++      a[j][e] = rv;
++      ss += rv * rv;
++    }
++    *(u4v*)(rout + (size_t)row * AR_H + c) = ro.u;
++  }
++  ss = wave_sum(ss);
++  if ((tid & 63) == 0) red[tid >> 6] = ss;
++  __syncthreads();
++  float tot = 0.f;
++#pragma unroll
++  for (int i = 0; i < NT / 64; i++) tot += red[i];
++  const float rsn = rsqrtf(tot / AR_H + eps);
++  float am = 0.f;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const V16 wv = wpv[j];
++#pragma unroll
++    for (int e = 0; e < 8; e++) { a[j][e] = a[j][e] * rsn * us2f(wv.e[e]); am = fmaxf(am, fabsf(a[j][e])); }
++  }
++  am = wave_max(am);
++  __syncthreads();
++  if ((tid & 63) == 0) red[tid >> 6] = am;
++  __syncthreads();
++  am = 0.f;
++#pragma unroll
++  for (int i = 0; i < NT / 64; i++) am = fmaxf(am, red[i]);
++  const float sc = fmaxf(am, 1e-12f) / 240.f;
++  const float isc = 1.f / sc;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    float t[8];
++#pragma unroll
++    for (int e = 0; e < 8; e++) t[e] = fminf(fmaxf(a[j][e] * isc, -240.f), 240.f);
++    unsigned lo = 0, hi = 0;
++    lo = __builtin_amdgcn_cvt_pk_fp8_f32(t[0], t[1], lo, false);
++    lo = __builtin_amdgcn_cvt_pk_fp8_f32(t[2], t[3], lo, true);
++    hi = __builtin_amdgcn_cvt_pk_fp8_f32(t[4], t[5], hi, false);
++    hi = __builtin_amdgcn_cvt_pk_fp8_f32(t[6], t[7], hi, true);
++    *(uint2*)(q8 + (size_t)row * AR_H + (tid + j * NT) * 8) = make_uint2(lo, hi);
++  }
++  if (tid == 0) s[row] = sc;
++}
++
++template <int NT>
++static void ar2_launch(int m, hipStream_t st, const torch::Tensor& o, const torch::Tensor& resid1, const torch::Tensor& w,
++                       torch::Tensor& rout, torch::Tensor& q8, torch::Tensor& s, const Ar2Ptrs& P, int rank, float eps, int osh) {
++  hipLaunchKernelGGL(ar2_norm_quant_kernel<NT>, dim3(m), dim3(NT), 0, st, (const unsigned short*)o.data_ptr(),
++                     (const unsigned short*)resid1.data_ptr(), (const unsigned short*)w.data_ptr(),
++                     (unsigned short*)rout.data_ptr(), (uint8_t*)q8.data_ptr(), s.data_ptr<float>(), P, rank, eps, osh);
++}
++
++void ar2_norm_quant(torch::Tensor o, torch::Tensor resid1, torch::Tensor w, torch::Tensor rout, torch::Tensor q8,
++                    torch::Tensor s, std::vector<int64_t> flags, std::vector<int64_t> rs, std::vector<int64_t> ag,
++                    int64_t rank, double eps, int64_t nt, int64_t osh) {
++  const int m = o.size(0);
++  TORCH_CHECK(o.size(1) == AR_H && m <= AR_MAXM && o.is_contiguous());
++  Ar2Ptrs P;
++  for (int r = 0; r < 4; r++) {
++    P.flag[r] = (unsigned*)flags[r]; P.rs[r] = (unsigned short*)rs[r]; P.ag[r] = (unsigned short*)ag[r];
++  }
++  auto st = at::hip::getCurrentHIPStream();
++  if (nt == 640) ar2_launch<640>(m, st, o, resid1, w, rout, q8, s, P, (int)rank, (float)eps, (int)osh);
++  else if (nt == 320) ar2_launch<320>(m, st, o, resid1, w, rout, q8, s, P, (int)rank, (float)eps, (int)osh);
++  else if (nt == 128) ar2_launch<128>(m, st, o, resid1, w, rout, q8, s, P, (int)rank, (float)eps, (int)osh);
++  else TORCH_CHECK(false, "ar2: nt must be 128/320/640");
++}
++
++int64_t alloc_uncached(int64_t size) {
++  void* buf = nullptr;
++  if (hipExtMallocWithFlags(&buf, size, hipDeviceMallocUncached) != hipSuccess) return 0;
++  hipMemset(buf, 0, size);
++  hipDeviceSynchronize();
++  return (int64_t)buf;
++}
++torch::Tensor ipc_handle(int64_t ptr) {
++  auto t = torch::empty({(int64_t)sizeof(hipIpcMemHandle_t)}, torch::kUInt8);
++  TORCH_CHECK(hipIpcGetMemHandle((hipIpcMemHandle_t*)t.data_ptr(), (void*)ptr) == hipSuccess);
++  return t;
++}
++int64_t ipc_open(torch::Tensor h) {
++  hipIpcMemHandle_t hh;
++  memcpy(&hh, h.data_ptr(), sizeof(hh));
++  void* p = nullptr;
++  TORCH_CHECK(hipIpcOpenMemHandle(&p, hh, hipIpcMemLazyEnablePeerAccess) == hipSuccess);
++  return (int64_t)p;
++}
++
++
++// ---------------------------------------------------------------------------------------------------------------
++// Phase "decode attention" (v2): GQA-8 paged decode, one WG (NW waves) per (split, kv head, seq); a page (16 tokens)
++// is one v_mfma_f32_16x16x16bf16 tile.  S^T = K Q^T, O^T = V^T P^T (8 q heads padded to 16 cols); the score C layout
++// is directly the P^T B-operand.  K loads: lane (r,g), load i -> token r, d chunk (i*4+g) (64B contiguous per token
++// row per instruction; the old g*32+i*8 mapping capped the stream at ~3.9 TB/s, this one ~4.45).  The same d
++// permutation is applied to Q.  V loads: lane (r,g), load j -> token g*4+j, d chunk r (256B rows).  DEPTH register
++// sets per wave keep DEPTH pages in flight.  Split-KV combine is done in-kernel by the last-arriving WG
++// (relaxed agent-scope partial stores + s_waitcnt + relaxed counter, reset by that WG: graph-replay safe).
++typedef short s4 __attribute__((ext_vector_type(4)));
++typedef float f4 __attribute__((ext_vector_type(4)));
++union U16 { u4v u; short s[8]; s4 h[2]; };
++
++
++// Fused qkv epilogue inputs for the attention kernels (prep.qkv == nullptr: read a pre-normed qn instead).
++struct AttnPrep {
++  const bf16* qkv; const bf16* qw; const bf16* kw; const bf16* cosT; const bf16* sinT;
++  const int64_t* pos; const int64_t* slot; float eps;
++  int es;   // element stride of the qkv columns: 1 = qkv [M, 2560] row-major, M = transposed qkv^T [2560, M]
++};
++// one wave: rmsnorm(w) + NeoX rope of one 128-wide head row; lane t owns elements t, t+64 (same math as
++// qkv_epilogue_kernel, incl. the bf16 rounding after the norm).
++__device__ __forceinline__ void head_norm_rope(const bf16* src, const bf16* w, const bf16* cs, const bf16* sn, int t,
++                                               float eps, float& o1, float& o2, int es = 1) {
++  const float x1 = b2f(src[t * es]), x2 = b2f(src[(t + 64) * es]);
++  const float ss = wave_sum(x1 * x1 + x2 * x2);
++  const float rr = rsqrtf(ss * (1.0f / 128) + eps);
++  const float n1 = rbf(x1 * rr * b2f(w[t])), n2 = rbf(x2 * rr * b2f(w[t + 64]));
++  const float c = b2f(cs[t]), sv = b2f(sn[t]);
++  o1 = n1 * c - n2 * sv;
++  o2 = n2 * c + n1 * sv;
++}
++
++template <int NW, int DEPTH>
++__global__ __launch_bounds__(NW * 64) void attn2_kernel(
++    const bf16* __restrict__ qn, const bf16* __restrict__ kc, const bf16* __restrict__ vc,
++    const int* __restrict__ bt, int np, int pps, int sp_n, float sl2,
++    float* __restrict__ part_o, float* __restrict__ part_ml, int* __restrict__ cnt, bf16* __restrict__ out, int mode,
++    AttnPrep P) {
++  constexpr int HKV = 2, G = 8, D = 128, NT = NW * 64;
++  // 1-D grid; WG -> XCD is round-robin (linear id % 8), so all splits of one (seq,kvh) are put on the same XCD:
++  // their partials then meet in that XCD's L2 and need no write-through / cross-XCD coherence.
++  const int splits = sp_n, Lb = blockIdx.x, j8 = Lb >> 3;
++  const int hd = (Lb & 7) + 8 * (j8 / splits), split = j8 % splits;
++  const int seq = hd >> 1, kvh = hd & 1;
++  const int w = threadIdx.x >> 6, l = threadIdx.x & 63, r = l & 15, g = l >> 4;
++  if ((mode & 32) && threadIdx.x == 0) {
++    const unsigned xcc = __builtin_amdgcn_s_getreg((3 << 11) | (0 << 6) | 20) & 15;
++    atomicOr((unsigned*)cnt + gridDim.x / splits + 1 + hd, 1u << xcc);
++  }
++  __shared__ float o_lds[NW][G][D];
++  __shared__ float ml_lds[NW][G][2];
++  __shared__ int last_flag;
++  __shared__ int blk_lds[256];
++
++  const int pbase = split * pps;
++  const int pcnt = min(pps, np - pbase);  // pages of this split (last split may be shorter)
++  for (int i = threadIdx.x; i < pcnt; i += NT) blk_lds[i] = bt[(size_t)seq * np + pbase + i];
++  __shared__ __attribute__((aligned(16))) bf16 q_lds[G][D];
++  const bf16* qsrc = qn + ((size_t)seq * HKV * G + kvh * G) * D;
++  int qstride = D;
++  if (P.qkv) {
++    // fused qkv epilogue: q-norm + rope of this kv head's 8 q heads -> LDS; the WG holding the last page also
++    // writes the new token's normed+roped k and its v into the cache (before anyone reads that page).
++    constexpr int NQKV = (16 + 2 * HKV) * D;
++    const int es = P.es;
++    const bf16* row = P.qkv + (es == 1 ? (size_t)seq * NQKV : (size_t)seq);
++    const int64_t ps = P.pos[seq];
++    const bf16* cs = P.cosT + ps * 64; const bf16* sn = P.sinT + ps * 64;
++    for (int hh = w; hh < G; hh += NW) {
++      float o1, o2;
++      head_norm_rope(row + (size_t)(kvh * G + hh) * D * es, P.qw, cs, sn, l, P.eps, o1, o2, es);
++      q_lds[hh][l] = f2b(o1);
++      q_lds[hh][l + 64] = f2b(o2);
++    }
++    if (split == splits - 1 && w < 2) {
++      const int64_t sl = P.slot[seq];
++      if (w == 0) {
++        float o1, o2;
++        head_norm_rope(row + (size_t)(16 + kvh) * D * es, P.kw, cs, sn, l, P.eps, o1, o2, es);
++        bf16* dst = (bf16*)kc + (size_t)sl * HKV * D + kvh * D;
++        dst[l] = f2b(o1);
++        dst[l + 64] = f2b(o2);
++      } else {
++        const bf16* vs = row + (size_t)(16 + HKV + kvh) * D * es;
++        bf16* dst = (bf16*)vc + (size_t)sl * HKV * D + kvh * D;
++        dst[l] = vs[l * es];
++        dst[l + 64] = vs[(l + 64) * es];
++      }
++      __builtin_amdgcn_s_waitcnt(0);
++    }
++    __syncthreads();
++    qsrc = &q_lds[0][0];
++  }
++  s4 qb[8];
++  {
++    U16 t[4];
++    if (r < G) {
++      const u4v* qp = (const u4v*)(qsrc + r * qstride);
++#pragma unroll
++      for (int i = 0; i < 4; ++i) t[i].u = qp[i * 4 + g];
++    } else {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) t[i].u = u4v{0u, 0u, 0u, 0u};
++    }
++#pragma unroll
++    for (int kk = 0; kk < 8; ++kk) qb[kk] = t[kk >> 1].h[kk & 1];
++  }
++  f4 o[8];
++#pragma unroll
++  for (int i = 0; i < 8; ++i) o[i] = f4{0.f, 0.f, 0.f, 0.f};
++  float mrun = -INFINITY, lrun = 0.f;
++  __syncthreads();
++  const u4v* kbase = (const u4v*)(kc + (size_t)kvh * D + (size_t)r * (HKV * D)) + g;       // + i*4 (u4v units)
++  const u4v* vbase = (const u4v*)(vc + (size_t)kvh * D + (size_t)(g * 4) * (HKV * D)) + r; // + j*32
++  U16 K[DEPTH][4], V[DEPTH][4];
++  auto load = [&](U16* kr, U16* vr, int p) {
++    const size_t base = (size_t)blk_lds[p] * (16 * HKV * D / 8);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) kr[i].u = __builtin_nontemporal_load(kbase + base + i * 4);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) vr[j].u = __builtin_nontemporal_load(vbase + base + j * 32);
++  };
++  auto compute = [&](const U16* kq, const U16* vq) {
++    f4 s = f4{0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++    for (int kk = 0; kk < 8; ++kk)
++      s = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(kq[kk >> 1].h[kk & 1], qb[kk], s, 0, 0, 0);
++    float mx = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3])) * sl2;
++    mx = fmaxf(mx, __shfl_xor(mx, 16, 64));
++    mx = fmaxf(mx, __shfl_xor(mx, 32, 64));
++    const float mnew = fmaxf(mrun, mx);
++    const float corr = exp2f(mrun - mnew);
++    mrun = mnew;
++    float pv[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) pv[i] = exp2f(s[i] * sl2 - mnew);
++    lrun = lrun * corr + (pv[0] + pv[1]) + (pv[2] + pv[3]);
++    s4 pb;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) { bf16 bb = f2b(pv[i]); pb[i] = *(short*)&bb; }
++#pragma unroll
++    for (int db = 0; db < 8; ++db) {
++      s4 vv;
++#pragma unroll
++      for (int j = 0; j < 4; ++j) vv[j] = vq[j].s[db];
++      o[db] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(vv, pb, o[db] * corr, 0, 0, 0);
++    }
++  };
++  // wave w owns local pages w, w+NW, ...; ring of DEPTH register sets
++  const int n = pcnt > w ? (pcnt - w + NW - 1) / NW : 0;
++  if (DEPTH > 1 && n >= DEPTH && n % DEPTH == 0) {
++    // branch-free steady state so the waitcnt pass can keep DEPTH pages in flight
++#pragma unroll
++    for (int d = 0; d < DEPTH; ++d) load(K[d], V[d], w + d * NW);
++    for (int j = 0; j < n - DEPTH; j += DEPTH) {
++#pragma unroll
++      for (int d = 0; d < DEPTH; ++d) {
++        compute(K[d], V[d]);
++        load(K[d], V[d], w + (j + d + DEPTH) * NW);
++      }
++    }
++#pragma unroll
++    for (int d = 0; d < DEPTH; ++d) compute(K[d], V[d]);
++  } else {
++    for (int j = 0; j < n; ++j) {
++      load(K[0], V[0], w + j * NW);
++      compute(K[0], V[0]);
++    }
++  }
++  lrun += __shfl_xor(lrun, 16, 64);
++  lrun += __shfl_xor(lrun, 32, 64);
++  if (r < G) {
++#pragma unroll
++    for (int db = 0; db < 8; ++db)
++#pragma unroll
++      for (int i = 0; i < 4; ++i) o_lds[w][r][(g * 4 + i) * 8 + db] = o[db][i];
++    if (g == 0) { ml_lds[w][r][0] = mrun; ml_lds[w][r][1] = lrun; }
++  }
++  __syncthreads();
++  // combine NW waves: thread -> (head h, 4*(NT/G/32)... ) : G*D = 1024 values, NT threads
++  constexpr int PER = G * D / NT;  // values per thread (4 for NW=4)
++  const int h = threadIdx.x / (D / PER), d0 = (threadIdx.x % (D / PER)) * PER;
++  float M = -INFINITY;
++#pragma unroll
++  for (int ww = 0; ww < NW; ++ww) M = fmaxf(M, ml_lds[ww][h][0]);
++  float L = 0.f, acc[PER];
++#pragma unroll
++  for (int i = 0; i < PER; ++i) acc[i] = 0.f;
++#pragma unroll
++  for (int ww = 0; ww < NW; ++ww) {
++    const float mw = ml_lds[ww][h][0];
++    const float f = mw == -INFINITY ? 0.f : exp2f(mw - M);
++    L += ml_lds[ww][h][1] * f;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) acc[i] += o_lds[ww][h][d0 + i] * f;
++  }
++  bf16* op = out + ((size_t)seq * HKV * G + kvh * G + h) * D + d0;
++  if (splits == 1) {
++    const float il = 1.f / L;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) op[i] = f2b(acc[i] * il);
++    return;
++  }
++  if (mode & 2) { if (acc[0] == 1.2345f) op[0] = f2b(L); return; }
++  const size_t pidx = ((size_t)seq * HKV + kvh) * splits;
++  static_assert(PER == 4 || PER == 2, "PER");
++  typedef float fP __attribute__((ext_vector_type(PER)));
++  {
++    fP t;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) t[i] = acc[i];
++    *(fP*)(part_o + ((pidx + split) * G + h) * D + d0) = t;
++  }
++  if (d0 == 0) *(float2*)(part_ml + ((pidx + split) * G + h) * 2) = make_float2(M, L);
++  if (mode & 8) return;
++  __builtin_amdgcn_s_waitcnt(0);
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    __builtin_amdgcn_s_waitcnt(0);
++    int prev = __hip_atomic_fetch_add(cnt + seq * HKV + kvh, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    last_flag = (prev == splits - 1);
++  }
++  __syncthreads();
++  if (!last_flag) return;
++  if (mode & 4) { if (threadIdx.x == 0) cnt[seq * HKV + kvh] = 0; return; }
++  asm volatile("buffer_inv sc0" ::: "memory");  // drop any stale L1 lines of the partial buffers (they live in this XCD's L2)
++  // last WG: merge all splits; loads issued CH splits at a time (independent relaxed agent loads, no serialization)
++  constexpr int CH = 8;
++  float MM = -INFINITY, LL = 0.f, a2[PER];
++#pragma unroll
++  for (int i = 0; i < PER; ++i) a2[i] = 0.f;
++  for (int s0 = 0; s0 < splits; s0 += CH) {
++    float2 mlv[CH];
++    fP pv[CH];
++#pragma unroll
++    for (int c = 0; c < CH; ++c) {
++      const int sp = s0 + c < splits ? s0 + c : s0;
++      mlv[c] = *(const float2*)(part_ml + ((pidx + sp) * G + h) * 2);
++      pv[c] = *(const fP*)(part_o + ((pidx + sp) * G + h) * D + d0);
++    }
++    float cm = MM;
++#pragma unroll
++    for (int c = 0; c < CH; ++c) if (s0 + c < splits) cm = fmaxf(cm, mlv[c].x);
++    const float fo = MM == -INFINITY ? 0.f : exp2f(MM - cm);
++    LL *= fo;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) a2[i] *= fo;
++#pragma unroll
++    for (int c = 0; c < CH; ++c) {
++      if (s0 + c < splits) {
++        const float2 ml = mlv[c];
++        const float f = ml.x == -INFINITY ? 0.f : exp2f(ml.x - cm);
++        LL += ml.y * f;
++#pragma unroll
++        for (int i = 0; i < PER; ++i) a2[i] += pv[c][i] * f;
++      }
++    }
++    MM = cm;
++  }
++  const float il = 1.f / LL;
++#pragma unroll
++  for (int i = 0; i < PER; ++i) op[i] = f2b(a2[i] * il);
++  if (threadIdx.x == 0) cnt[seq * HKV + kvh] = 0;
++}
++
++template <int NW, int DEPTH>
++static void attn2_launch(dim3 grid, hipStream_t st, const bf16* q, const bf16* k, const bf16* v, const int* bt, int np,
++                         int pps, int sp, float sl2, float* po, float* pml, int* cnt, bf16* out, int mode, AttnPrep P) {
++  hipLaunchKernelGGL((attn2_kernel<NW, DEPTH>), grid, dim3(NW * 64), 0, st, q, k, v, bt, np, pps, sp, sl2, po, pml, cnt, out, mode, P);
++}
++
++
++static AttnPrep make_prep(const std::vector<torch::Tensor>& prep, double eps) {
++  AttnPrep P{};
++  if (prep.empty()) return P;
++  TORCH_CHECK(prep.size() == 7 && prep[0].is_contiguous() && prep[0].dim() == 2);
++  // qkv [M, 2560] (es 1) or qkv^T [2560, M] (es M); a trailing 1-elem marker tensor is not used, the shape decides
++  const bool tr = prep[0].size(0) == 20 * 128 && prep[0].size(1) != 20 * 128;
++  TORCH_CHECK(tr || prep[0].size(1) == 20 * 128);
++  P.es = tr ? (int)prep[0].size(1) : 1;
++  P.qkv = (const bf16*)prep[0].data_ptr(); P.qw = (const bf16*)prep[1].data_ptr(); P.kw = (const bf16*)prep[2].data_ptr();
++  P.cosT = (const bf16*)prep[3].data_ptr(); P.sinT = (const bf16*)prep[4].data_ptr();
++  P.pos = prep[5].data_ptr<int64_t>(); P.slot = prep[6].data_ptr<int64_t>(); P.eps = (float)eps;
++  return P;
++}
++
++void attn2(torch::Tensor qn, torch::Tensor kc, torch::Tensor vc, torch::Tensor bt, int64_t splits, double scale,
++           torch::Tensor part_o, torch::Tensor part_ml, torch::Tensor cnt, torch::Tensor out, int64_t nw, int64_t depth, int64_t mode,
++           std::vector<torch::Tensor> prep, double eps) {
++  const int m = qn.size(0);
++  const AttnPrep P = make_prep(prep, eps);
++  const int np = bt.size(1);
++  TORCH_CHECK(splits >= 1 && (np + splits - 1) / splits <= 256 && (np + splits - 1) / splits * (splits - 1) < np && qn.size(1) == 16 && qn.size(2) == 128 && kc.size(1) == 16 &&
++              kc.size(2) == 2 && bt.is_contiguous() && qn.is_contiguous());
++  TORCH_CHECK(splits == 1 || (part_o.numel() >= (int64_t)m * 2 * splits * 8 * 128 && part_ml.numel() >= (int64_t)m * 2 * splits * 16 &&
++                              cnt.numel() >= m * 2));
++  const int pps = (np + splits - 1) / splits;
++  TORCH_CHECK((m * 2) % 8 == 0);
++  dim3 grid(splits * 2 * m);
++  auto st = at::hip::getCurrentHIPStream();
++  const float sl2 = (float)(scale * 1.4426950408889634);
++  auto q = (const bf16*)qn.data_ptr(); auto k = (const bf16*)kc.data_ptr(); auto v = (const bf16*)vc.data_ptr();
++  auto po = part_o.data_ptr<float>(); auto pml = part_ml.data_ptr<float>(); auto c = cnt.data_ptr<int>();
++  auto o = (bf16*)out.data_ptr();
++  const int* b = bt.data_ptr<int>();
++  if (nw == 4 && depth == 1) attn2_launch<4, 1>(grid, st, q, k, v, b, np, pps, (int)splits, sl2, po, pml, c, o, (int)mode, P);
++  else if (nw == 4 && depth == 2) attn2_launch<4, 2>(grid, st, q, k, v, b, np, pps, (int)splits, sl2, po, pml, c, o, (int)mode, P);
++  else if (nw == 4 && depth == 3) attn2_launch<4, 3>(grid, st, q, k, v, b, np, pps, (int)splits, sl2, po, pml, c, o, (int)mode, P);
++  else if (nw == 8 && depth == 1) attn2_launch<8, 1>(grid, st, q, k, v, b, np, pps, (int)splits, sl2, po, pml, c, o, (int)mode, P);
++  else if (nw == 8 && depth == 2) attn2_launch<8, 2>(grid, st, q, k, v, b, np, pps, (int)splits, sl2, po, pml, c, o, (int)mode, P);
++  else if (nw == 4 && depth == 4) attn2_launch<4, 4>(grid, st, q, k, v, b, np, pps, (int)splits, sl2, po, pml, c, o, (int)mode, P);
++  else TORCH_CHECK(false, "attn2: unsupported nw/depth");
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// attn3: like attn2, but one WG per (seq, split) covers BOTH kv heads (waves [0,WPH) head 0, [WPH,2WPH) head 1).
++// Wave w and w+WPH walk the same pages at the same time, so each 8KB NHD page (heads interleaved per token) is read
++// as a whole by one WG at once (DRAM row locality) instead of two half-pages at different times.
++// Split combine: last-arriving WG per seq (all splits of a seq sit on one XCD: 1-D grid, linear id % 8 = XCD).
++template <int WPH, int DEPTH>
++__global__ __launch_bounds__(WPH * 128) void attn3_kernel(
++    const bf16* __restrict__ qn, const bf16* __restrict__ kc, const bf16* __restrict__ vc,
++    const int* __restrict__ bt, int np, int pps, int splits, float sl2,
++    float* __restrict__ part_o, float* __restrict__ part_ml, int* __restrict__ cnt, bf16* __restrict__ out, int mode,
++    AttnPrep P) {
++  constexpr int HKV = 2, G = 8, D = 128, NW = 2 * WPH, NT = NW * 64;
++  const int Lb = blockIdx.x, j8 = Lb >> 3;
++  const int seq = (Lb & 7) + 8 * (j8 / splits), split = j8 % splits;
++  const int w = threadIdx.x >> 6, kvh = w / WPH, wl = w % WPH;
++  const int l = threadIdx.x & 63, r = l & 15, g = l >> 4;
++  __shared__ float o_lds[NW][G][D];
++  __shared__ float ml_lds[NW][G][2];
++  __shared__ int last_flag;
++  __shared__ int blk_lds[256];
++
++  const int pbase = split * pps;
++  const int pcnt = min(pps, np - pbase);
++  for (int i = threadIdx.x; i < pcnt; i += NT) blk_lds[i] = bt[(size_t)seq * np + pbase + i];
++  __shared__ __attribute__((aligned(16))) bf16 q_lds[HKV * G][D];
++  const bf16* qsrc = qn + ((size_t)seq * HKV * G + kvh * G) * D;
++  if (P.qkv) {
++    constexpr int NQKV = (16 + 2 * HKV) * D;
++    const int es = P.es;
++    const bf16* row = P.qkv + (es == 1 ? (size_t)seq * NQKV : (size_t)seq);
++    const int64_t ps = P.pos[seq];
++    const bf16* cs = P.cosT + ps * 64; const bf16* sn = P.sinT + ps * 64;
++    for (int hh = w; hh < HKV * G; hh += NW) {
++      float o1, o2;
++      head_norm_rope(row + (size_t)hh * D * es, P.qw, cs, sn, l, P.eps, o1, o2, es);
++      q_lds[hh][l] = f2b(o1);
++      q_lds[hh][l + 64] = f2b(o2);
++    }
++    if (split == splits - 1 && w < 2 * HKV) {
++      const int64_t sl = P.slot[seq];
++      const int hk = w & 1;
++      if (w < HKV) {
++        float o1, o2;
++        head_norm_rope(row + (size_t)(16 + hk) * D * es, P.kw, cs, sn, l, P.eps, o1, o2, es);
++        bf16* dst = (bf16*)kc + (size_t)sl * HKV * D + hk * D;
++        dst[l] = f2b(o1);
++        dst[l + 64] = f2b(o2);
++      } else {
++        const bf16* vs = row + (size_t)(16 + HKV + hk) * D * es;
++        bf16* dst = (bf16*)vc + (size_t)sl * HKV * D + hk * D;
++        dst[l] = vs[l * es];
++        dst[l + 64] = vs[(l + 64) * es];
++      }
++      __builtin_amdgcn_s_waitcnt(0);
++    }
++    __syncthreads();
++    qsrc = &q_lds[kvh * G][0];
++  }
++  s4 qb[8];
++  {
++    U16 t[4];
++    if (r < G) {
++      const u4v* qp = (const u4v*)(qsrc + r * D);
++#pragma unroll
++      for (int i = 0; i < 4; ++i) t[i].u = qp[i * 4 + g];
++    } else {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) t[i].u = u4v{0u, 0u, 0u, 0u};
++    }
++#pragma unroll
++    for (int kk = 0; kk < 8; ++kk) qb[kk] = t[kk >> 1].h[kk & 1];
++  }
++  f4 o[8];
++#pragma unroll
++  for (int i = 0; i < 8; ++i) o[i] = f4{0.f, 0.f, 0.f, 0.f};
++  float mrun = -INFINITY, lrun = 0.f;
++  __syncthreads();
++  const u4v* kbase = (const u4v*)(kc + (size_t)kvh * D + (size_t)r * (HKV * D)) + g;
++  const u4v* vbase = (const u4v*)(vc + (size_t)kvh * D + (size_t)(g * 4) * (HKV * D)) + r;
++  U16 K[DEPTH][4], V[DEPTH][4];
++  auto load = [&](U16* kr, U16* vr, int p) {
++    const size_t base = (size_t)blk_lds[p] * (16 * HKV * D / 8);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) kr[i].u = __builtin_nontemporal_load(kbase + base + i * 4);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) vr[j].u = __builtin_nontemporal_load(vbase + base + j * 32);
++  };
++  auto compute = [&](const U16* kq, const U16* vq) {
++    f4 s = f4{0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++    for (int kk = 0; kk < 8; ++kk)
++      s = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(kq[kk >> 1].h[kk & 1], qb[kk], s, 0, 0, 0);
++    float mx = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3])) * sl2;
++    mx = fmaxf(mx, __shfl_xor(mx, 16, 64));
++    mx = fmaxf(mx, __shfl_xor(mx, 32, 64));
++    const float mnew = fmaxf(mrun, mx);
++    const float corr = exp2f(mrun - mnew);
++    mrun = mnew;
++    float pv[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) pv[i] = exp2f(s[i] * sl2 - mnew);
++    lrun = lrun * corr + (pv[0] + pv[1]) + (pv[2] + pv[3]);
++    s4 pb;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) { bf16 bb = f2b(pv[i]); pb[i] = *(short*)&bb; }
++#pragma unroll
++    for (int db = 0; db < 8; ++db) {
++      s4 vv;
++#pragma unroll
++      for (int j = 0; j < 4; ++j) vv[j] = vq[j].s[db];
++      o[db] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(vv, pb, o[db] * corr, 0, 0, 0);
++    }
++  };
++  const int n = pcnt > wl ? (pcnt - wl + WPH - 1) / WPH : 0;
++  if (DEPTH > 1 && n >= DEPTH && n % DEPTH == 0) {
++    // branch-free steady state so the waitcnt pass can keep DEPTH pages in flight
++#pragma unroll
++    for (int d = 0; d < DEPTH; ++d) load(K[d], V[d], wl + d * WPH);
++    for (int j = 0; j < n - DEPTH; j += DEPTH) {
++#pragma unroll
++      for (int d = 0; d < DEPTH; ++d) {
++        compute(K[d], V[d]);
++        load(K[d], V[d], wl + (j + d + DEPTH) * WPH);
++      }
++    }
++#pragma unroll
++    for (int d = 0; d < DEPTH; ++d) compute(K[d], V[d]);
++  } else {
++    for (int j = 0; j < n; ++j) {
++      load(K[0], V[0], wl + j * WPH);
++      compute(K[0], V[0]);
++    }
++  }
++  lrun += __shfl_xor(lrun, 16, 64);
++  lrun += __shfl_xor(lrun, 32, 64);
++  if (r < G) {
++#pragma unroll
++    for (int db = 0; db < 8; ++db)
++#pragma unroll
++      for (int i = 0; i < 4; ++i) o_lds[w][r][(g * 4 + i) * 8 + db] = o[db][i];
++    if (g == 0) { ml_lds[w][r][0] = mrun; ml_lds[w][r][1] = lrun; }
++  }
++  __syncthreads();
++  // combine waves of each head: 2*G*D = 2048 values over NT threads
++  constexpr int PER = 2 * G * D / NT;
++  static_assert(PER == 4 || PER == 2 || PER == 8, "PER");
++  const int ch = threadIdx.x / (G * D / PER);            // kv head
++  const int h = (threadIdx.x / (D / PER)) % G, d0 = (threadIdx.x % (D / PER)) * PER;
++  float M = -INFINITY;
++#pragma unroll
++  for (int ww = 0; ww < WPH; ++ww) M = fmaxf(M, ml_lds[ch * WPH + ww][h][0]);
++  float L = 0.f, acc[PER];
++#pragma unroll
++  for (int i = 0; i < PER; ++i) acc[i] = 0.f;
++#pragma unroll
++  for (int ww = 0; ww < WPH; ++ww) {
++    const float mw = ml_lds[ch * WPH + ww][h][0];
++    const float f = mw == -INFINITY ? 0.f : exp2f(mw - M);
++    L += ml_lds[ch * WPH + ww][h][1] * f;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) acc[i] += o_lds[ch * WPH + ww][h][d0 + i] * f;
++  }
++  bf16* op = out + ((size_t)seq * HKV * G + ch * G + h) * D + d0;
++  if (splits == 1) {
++    const float il = 1.f / L;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) op[i] = f2b(acc[i] * il);
++    return;
++  }
++  const size_t pidx = ((size_t)seq * HKV + ch) * splits;
++  typedef float fP __attribute__((ext_vector_type(PER)));
++  {
++    fP t;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) t[i] = acc[i];
++    *(fP*)(part_o + ((pidx + split) * G + h) * D + d0) = t;
++  }
++  if (d0 == 0) *(float2*)(part_ml + ((pidx + split) * G + h) * 2) = make_float2(M, L);
++  __builtin_amdgcn_s_waitcnt(0);
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    __builtin_amdgcn_s_waitcnt(0);
++    int prev = __hip_atomic_fetch_add(cnt + seq, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    last_flag = (prev == splits - 1);
++  }
++  __syncthreads();
++  if (!last_flag) return;
++  asm volatile("buffer_inv sc0" ::: "memory");
++  constexpr int CH = 8;
++  float MM = -INFINITY, LL = 0.f, a2[PER];
++#pragma unroll
++  for (int i = 0; i < PER; ++i) a2[i] = 0.f;
++  for (int s0 = 0; s0 < splits; s0 += CH) {
++    float2 mlv[CH];
++    fP pv[CH];
++#pragma unroll
++    for (int c = 0; c < CH; ++c) {
++      const int sp = s0 + c < splits ? s0 + c : s0;
++      mlv[c] = *(const float2*)(part_ml + ((pidx + sp) * G + h) * 2);
++      pv[c] = *(const fP*)(part_o + ((pidx + sp) * G + h) * D + d0);
++    }
++    float cm = MM;
++#pragma unroll
++    for (int c = 0; c < CH; ++c) if (s0 + c < splits) cm = fmaxf(cm, mlv[c].x);
++    const float fo = MM == -INFINITY ? 0.f : exp2f(MM - cm);
++    LL *= fo;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) a2[i] *= fo;
++#pragma unroll
++    for (int c = 0; c < CH; ++c) {
++      if (s0 + c < splits) {
++        const float2 ml = mlv[c];
++        const float f = ml.x == -INFINITY ? 0.f : exp2f(ml.x - cm);
++        LL += ml.y * f;
++#pragma unroll
++        for (int i = 0; i < PER; ++i) a2[i] += pv[c][i] * f;
++      }
++    }
++    MM = cm;
++  }
++  const float il = 1.f / LL;
++#pragma unroll
++  for (int i = 0; i < PER; ++i) op[i] = f2b(a2[i] * il);
++  if (threadIdx.x == 0) cnt[seq] = 0;
++}
++
++template <int WPH, int DEPTH>
++static void attn3_launch(int nblk, hipStream_t st, const bf16* q, const bf16* k, const bf16* v, const int* bt, int np,
++                         int pps, int sp, float sl2, float* po, float* pml, int* cnt, bf16* out, int mode, AttnPrep P) {
++  hipLaunchKernelGGL((attn3_kernel<WPH, DEPTH>), dim3(nblk), dim3(WPH * 128), 0, st, q, k, v, bt, np, pps, sp, sl2, po, pml,
++                     cnt, out, mode, P);
++}
++
++void attn3(torch::Tensor qn, torch::Tensor kc, torch::Tensor vc, torch::Tensor bt, int64_t splits, double scale,
++           torch::Tensor part_o, torch::Tensor part_ml, torch::Tensor cnt, torch::Tensor out, int64_t wph, int64_t depth,
++           int64_t mode, std::vector<torch::Tensor> prep, double eps) {
++  const int m = qn.size(0);
++  const AttnPrep P = make_prep(prep, eps);
++  const int np = bt.size(1);
++  const int pps = (np + splits - 1) / splits;
++  TORCH_CHECK(splits >= 1 && pps <= 256 && pps * (splits - 1) < np && qn.size(1) == 16 && qn.size(2) == 128 &&
++              kc.size(1) == 16 && kc.size(2) == 2 && bt.is_contiguous() && qn.is_contiguous() && m % 8 == 0);
++  TORCH_CHECK(splits == 1 || (part_o.numel() >= (int64_t)m * 2 * splits * 8 * 128 &&
++                              part_ml.numel() >= (int64_t)m * 2 * splits * 16 && cnt.numel() >= m));
++  auto st = at::hip::getCurrentHIPStream();
++  const float sl2 = (float)(scale * 1.4426950408889634);
++  auto q = (const bf16*)qn.data_ptr(); auto k = (const bf16*)kc.data_ptr(); auto v = (const bf16*)vc.data_ptr();
++  auto po = part_o.data_ptr<float>(); auto pml = part_ml.data_ptr<float>(); auto c = cnt.data_ptr<int>();
++  auto o = (bf16*)out.data_ptr();
++  const int* b = bt.data_ptr<int>();
++  const int nblk = splits * m, sp = (int)splits, md = (int)mode;
++  if (wph == 4 && depth == 1) attn3_launch<4, 1>(nblk, st, q, k, v, b, np, pps, sp, sl2, po, pml, c, o, md, P);
++  else if (wph == 4 && depth == 2) attn3_launch<4, 2>(nblk, st, q, k, v, b, np, pps, sp, sl2, po, pml, c, o, md, P);
++  else if (wph == 2 && depth == 1) attn3_launch<2, 1>(nblk, st, q, k, v, b, np, pps, sp, sl2, po, pml, c, o, md, P);
++  else if (wph == 4 && depth == 3) attn3_launch<4, 3>(nblk, st, q, k, v, b, np, pps, sp, sl2, po, pml, c, o, md, P);
++  else if (wph == 4 && depth == 4) attn3_launch<4, 4>(nblk, st, q, k, v, b, np, pps, sp, sl2, po, pml, c, o, md, P);
++  else if (wph == 2 && depth == 2) attn3_launch<2, 2>(nblk, st, q, k, v, b, np, pps, sp, sl2, po, pml, c, o, md, P);
++  else TORCH_CHECK(false, "attn3: unsupported wph/depth");
++}
++
++#ifndef FL_NO_MODULE
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
++  mod.def("attn3", &attn3);
++  mod.def("attn2", &attn2);
++  mod.def("qkv_epilogue", &qkv_epilogue);
++  mod.def("ar_norm_quant", &ar_norm_quant);
++  mod.def("ar2_norm_quant", &ar2_norm_quant);
++  mod.def("alloc_uncached", &alloc_uncached);
++  mod.def("ipc_handle", &ipc_handle);
++  mod.def("ipc_open", &ipc_open);
++}
++#endif
+diff --git a/kernel_src/mk.hip b/kernel_src/mk.hip
+new file mode 100644
+index 0000000..6ddaab9
+--- /dev/null
++++ b/kernel_src/mk.hip
+@@ -0,0 +1,1080 @@
++// ONE-launch persistent decode-attention block (per rank): QKV split-K GEMM (input add+RMSNorm folded: the row
++// scale is applied by the consumer) -> grid barrier -> attn2-style paged attention with fused q/k norm + rope +
++// new k/v cache write and in-kernel split combine -> grid barrier -> o_proj split-K GEMM -> grid barrier ->
++// two-shot IPC all-reduce + residual add + RMSNorm + fp8 quant (ar2).  Grid = co-resident persistent CTAs.
++#define FL_NO_MODULE
++#include "fl_ops.hip"
++
++#define MK_NT 256
++#ifndef MK_BSLEEP
++#define MK_BSLEEP 2   // grid-barrier poll sleep (x64 clk): hundreds of idle pollers must not crowd the memory channels
++#endif
++#define MK_KSO 4     // o_proj split-K (K chunk 512): 80 x 4 = 320 items
++#define MK_SMEM 30720   // 2 CTAs/CU must fit in 64 KiB LDS
++
++struct MkArgs {
++  const unsigned short *x, *resid, *w_in, *wqkv, *wo, *w_post;
++  const bf16 *qw, *kw, *cosT, *sinT;
++  const int64_t *pos, *slot;
++  bf16 *kc, *vc;
++  const int* bt;
++  float *qpart, *opart, *part_o, *part_ml;
++  unsigned short* attn;
++  int* cnt;
++  unsigned* bar;
++  unsigned short* rout; uint8_t* q8; float* s;
++  Ar2Ptrs P;
++  unsigned long long* dbg;
++  int* ocnt;
++  float* rss;
++  int unc, uncq, uncp;
++  int rank, m, np, splits, pps, osh, mode, artile;
++  float eps, sl2;
++};
++
++#define MK_TS(i) do { if (a.dbg && threadIdx.x == 0) a.dbg[blockIdx.x * 32 + (i)] = wall_clock64(); } while (0)
++#define MK_TR(row, i) do { if (a.dbg && threadIdx.x == 0) a.dbg[1024 * 32 + (row) * 8 + (i)] = wall_clock64(); } while (0)
++// hierarchical grid barrier (one per call per phase, monotone generations, graph-replay safe).
++// bar: [8 group counters | global counter | global flag | 8 group flags], 32 u32 (128 B) apart; group = blockIdx % 8.
++// Arrivals hit 8 counters in parallel, only the 8 group leaders touch the global counter, pollers spin on their
++// group's flag (a single 608-way counter + 608 pollers on one address cost tens of us per barrier).
++// split-phase form of the same barrier: arrive (the global last arriver releases all 8 group flags itself, so no group
++// leader has to relay), independent work, then wait.
++__device__ __forceinline__ unsigned mk_bar_arrive(unsigned* bar, bool rel = true) {
++  __shared__ unsigned s_gen2;
++  asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    if (rel) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    const unsigned G = gridDim.x, x = blockIdx.x & 7;
++    const unsigned nx = (G - x + 7) / 8;
++    const unsigned old = __hip_atomic_fetch_add(bar + x * 32, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    const unsigned gen = old / nx + 1u;
++    if (old % nx == nx - 1u) {
++      const unsigned o2 = __hip_atomic_fetch_add(bar + 8 * 32, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      if ((o2 & 7u) == 7u) {
++        for (int y = 0; y < 8; ++y) __hip_atomic_store(bar + (10 + y) * 32, gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++      }
++    }
++    s_gen2 = gen;
++  }
++  __syncthreads();
++  return s_gen2;
++}
++__device__ __forceinline__ void mk_bar_wait(unsigned* bar, unsigned gen, bool acq = true) {
++  if (threadIdx.x == 0) {
++    unsigned* xf = bar + (10 + (blockIdx.x & 7)) * 32;
++    while ((int)(__hip_atomic_load(xf, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - gen) < 0) __builtin_amdgcn_s_sleep(MK_BSLEEP);
++    if (acq) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++  }
++  __syncthreads();
++}
++
++__device__ __forceinline__ unsigned mk_barrier(unsigned* bar, bool rel = true, bool acq = true) {
++  const unsigned g = mk_bar_arrive(bar, rel);
++  mk_bar_wait(bar, g, acq);
++  return g;
++}
++
++// one WG item: out[tok][n0 .. n0+64) (fp32 partial over k in [k0, k0 + NKB*32)) = A[tok][k] . W[n][k]
++// wave w owns cols n0 + 16w .. +16; W streamed straight to registers (all NKB loads in flight), A staged in LDS.
++template <int NKB>
++__device__ __forceinline__ void mk_wload(const unsigned short* __restrict__ W, int K, int n0, int k0, U16 (&wr)[NKB]) {
++  const int w = threadIdx.x >> 6, l = threadIdx.x & 63, r = l & 15, g = l >> 4;
++  const u4v* wp = (const u4v*)(W + (size_t)(n0 + w * 16 + r) * K + k0 + g * 8);
++#pragma unroll
++  for (int kb = 0; kb < NKB; ++kb) wr[kb].u = __builtin_nontemporal_load(wp + kb * 4);
++}
++
++// W-through-LDS layout (WL): register kb = 2 s + i holds, for wave w, lane l, qq = l + 64 i: row 16 w + qq / 8,
++// 16 B chunk s * 8 + qq % 8 of the item's k range: each load instruction reads 8 rows x 128 B (vs 16 rows x 64 B),
++// ~1.5x the HBM rate of the direct MFMA-layout load.  Stage s (64 k) is transposed through a wave-private LDS tile.
++template <int NKB>
++__device__ __forceinline__ void mk_wload2(const unsigned short* __restrict__ W, int K, int n0, int k0, U16 (&wr)[NKB]) {
++  const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
++#pragma unroll
++  for (int kb = 0; kb < NKB; ++kb) {
++    const int s = kb >> 1, qq = l + 64 * (kb & 1);
++    wr[kb].u = __builtin_nontemporal_load((const u4v*)(W + (size_t)(n0 + 16 * w + (qq >> 3)) * K + k0 + (s * 8 + (qq & 7)) * 8));
++  }
++}
++
++template <int MB, int KL, int NKB, bool QKV, bool WL = false>
++__device__ __forceinline__ void mk_gemm(const MkArgs& a, const unsigned short* __restrict__ W, int K, int N, int n0,
++                                        int k0, float* __restrict__ out, unsigned short* lds, U16 (&wr)[NKB], bool wpre) {
++  constexpr int MP = MB * 16, LDA = KL + 8, NS = NKB * 32 / KL;
++  static_assert(NS * KL == NKB * 32, "KL");
++  constexpr int AB = (MP * LDA * 2 + 15) / 16 * 16, LDW = 72;
++  static_assert(AB + (WL ? 64 * LDW * 2 : 0) <= MK_SMEM - 16, "smem");
++  static_assert(!WL || KL % 64 == 0, "WL needs KL % 64 == 0");
++  const int w = threadIdx.x >> 6, l = threadIdx.x & 63, r = l & 15, g = l >> 4;
++  const int M = a.m;
++  constexpr int TB = QKV ? 12 : 8;
++  MK_TS(TB);
++  unsigned short* wl = lds + AB / 2 + w * 16 * LDW;
++  if (!wpre && !WL) mk_wload<NKB>(W, K, n0, k0, wr);
++  f4 acc[MB];
++#pragma unroll
++  for (int tb = 0; tb < MB; ++tb) acc[tb] = f4{0.f, 0.f, 0.f, 0.f};
++  // A staging is software-pipelined: stage st+1's global loads are issued before stage st's MFMAs
++  constexpr int NCK = MP * KL / 8, NCH = (NCK + MK_NT - 1) / MK_NT;
++  // A operand prefetched PF stages ahead (ring of PF register buffers): the stage chain is latency-serial otherwise
++  constexpr int PF = (WL && NS > 2) ? 2 : 1;
++  u4v px[PF][NCH], pr[PF][NCH], pw[PF][QKV ? NCH : 1];
++  auto fetch = [&](int st) {
++#pragma unroll
++    for (int i = 0; i < NCH; ++i) {
++      const int c = threadIdx.x + i * MK_NT, t = c / (KL / 8), kq = (c % (KL / 8)) * 8;
++      if (c < NCK && t < M) {
++        const size_t off = (size_t)t * K + k0 + st * KL + kq;
++        if (QKV) {
++          px[st % PF][i] = *(const u4v*)(a.x + off); pr[st % PF][i] = *(const u4v*)(a.resid + off);
++          pw[st % PF][QKV ? i : 0] = *(const u4v*)(a.w_in + k0 + st * KL + kq);   // w_in with the A stage (not a dependent load in commit)
++        }
++        else px[st % PF][i] = *(const u4v*)(a.attn + off);
++      }
++    }
++  };
++  // QKV items of column tile 0 also accumulate the input-RMSNorm sum of squares of resid1 per row (a.rss, fp32 atomics
++  // after a GL-lane shuffle reduction), so attention items need not re-read the 10 KiB x and resid rows.
++  const bool doss = QKV && a.rss && n0 == 0;
++  constexpr int GL = (KL / 8) >= 16 ? 16 : (KL / 8);
++  static_assert((KL / 8) % GL == 0 && (GL & (GL - 1)) == 0, "GL");
++  auto commit = [&](int st) {
++#pragma unroll
++    for (int i = 0; i < NCH; ++i) {
++      const int c = threadIdx.x + i * MK_NT, t = c / (KL / 8), kq = (c % (KL / 8)) * 8;
++      float sq = 0.f;
++      if (c < NCK) {
++        V16 v;
++        v.u = u4v{0u, 0u, 0u, 0u};
++        if (t < M) {
++          if (QKV) {
++            V16 xv, rv, wv;
++            xv.u = px[st % PF][i]; rv.u = pr[st % PF][i];
++            wv.u = pw[st % PF][QKV ? i : 0];
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++              const float tt = rbf2(us2f(xv.e[e]) + us2f(rv.e[e]));
++              sq += tt * tt;
++              v.e[e] = f2us(tt * us2f(wv.e[e]));
++            }
++          } else {
++            v.u = px[st % PF][i];
++          }
++        }
++        *(u4v*)(lds + t * LDA + kq) = v.u;
++      }
++      if (doss) {
++#pragma unroll
++        for (int o = 1; o < GL; o <<= 1) sq += __shfl_xor(sq, o, 64);
++        if ((threadIdx.x & (GL - 1)) == 0 && c < NCK && t < M) atomicAdd(a.rss + t, sq);
++      }
++    }
++  };
++#pragma unroll
++  for (int st = 0; st < PF; ++st) if (st < NS) fetch(st);
++  if (!wpre && WL) mk_wload2<NKB>(W, K, n0, k0, wr);   // after the first A stages: their loads return first
++#pragma unroll
++  for (int st = 0; st < NS; ++st) {
++    __syncthreads();
++    commit(st);
++    if (st == 0) MK_TS(TB + 1);
++    if (st + PF < NS) fetch(st + PF);
++    __syncthreads();
++#pragma unroll
++    for (int kk = 0; kk < KL / 32; ++kk) {
++      U16 aw;
++      if (WL) {
++        const int s = (st * KL) / 64 + kk / 2;
++        if ((kk & 1) == 0) {   // transpose stage s (64 k) of this wave's 16 rows through LDS (wave-private, in-order)
++#pragma unroll
++          for (int i = 0; i < 2; ++i) {
++            const int qq = l + 64 * i;
++            *(u4v*)(wl + (qq >> 3) * LDW + (qq & 7) * 8) = wr[2 * s + i].u;
++          }
++          asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
++        }
++        aw.u = *(const u4v*)(wl + r * LDW + (kk & 1) * 32 + g * 8);
++      } else {
++        aw = wr[st * (KL / 32) + kk];
++      }
++#pragma unroll
++      for (int tb = 0; tb < MB; ++tb) {
++        U16 b;
++        b.u = *(const u4v*)(lds + (tb * 16 + r) * LDA + kk * 32 + g * 8);
++        acc[tb] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(aw.h[0], b.h[0], acc[tb], 0, 0, 0);
++        acc[tb] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(aw.h[1], b.h[1], acc[tb], 0, 0, 0);
++      }
++    }
++  }
++  MK_TS(TB + 2);
++#pragma unroll
++  for (int tb = 0; tb < MB; ++tb) {
++    const int tok = tb * 16 + r;
++    if (tok < M) *(f4*)(out + (size_t)tok * N + n0 + w * 16 + g * 4) = acc[tb];
++  }
++}
++
++__device__ __forceinline__ void mk_norm_rope(float x1, float x2, const bf16* w, const bf16* cs, const bf16* sn, int t,
++                                             float eps, float& o1, float& o2) {
++  const float ss = wave_sum(x1 * x1 + x2 * x2);
++  const float rr = rsqrtf(ss * (1.0f / 128) + eps);
++  const float n1 = rbf(x1 * rr * b2f(w[t])), n2 = rbf(x2 * rr * b2f(w[t + 64]));
++  const float c = b2f(cs[t]), sv = b2f(sn[t]);
++  o1 = n1 * c - n2 * sv;
++  o2 = n2 * c + n1 * sv;
++}
++
++// attention item (split, kv head, seq), 4 waves; same math as attn2_kernel<4, DEPTH> + fused prologue.
++// attention item prologue that does not depend on the QKV phase: block-table slice -> LDS, input-RMSNorm sum of squares
++// of the seq row -> red[0..3].  Run before grid barrier 1 (pre = true in mk_attn) so it is off the post-barrier path.
++struct MkPre { float c, s, qw0, qw1, kw0, kw1; int64_t sl; };
++__device__ __forceinline__ void mk_nr2(float x1, float x2, float w1, float w2, float c, float sv, float eps, float& o1, float& o2) {
++  const float ss = wave_sum(x1 * x1 + x2 * x2);
++  const float rr = rsqrtf(ss * (1.0f / 128) + eps);
++  const float n1 = rbf(x1 * rr * w1), n2 = rbf(x2 * rr * w2);
++  o1 = n1 * c - n2 * sv;
++  o2 = n2 * c + n1 * sv;
++}
++__device__ __forceinline__ void mk_attn_pre(const MkArgs& a, int Lb, unsigned char* sm, MkPre& pr) {
++  constexpr int NT = 256;
++  const int splits = a.splits, j8 = Lb >> 3;
++  const int hd = (Lb & 7) + 8 * (j8 / splits), split = j8 % splits;
++  const int seq = hd >> 1;
++  const int w = threadIdx.x >> 6, l = threadIdx.x & 63;
++  int* blk_lds = (int*)(sm + 18688);
++  float* red = (float*)(sm + 19712);
++  const int np = a.np;
++  __syncthreads();
++  {   // per-lane rope / norm-weight operands (pos -> cos/sin is the only dependent pair)
++    const int64_t ps = a.pos[seq];
++    pr.sl = a.slot[seq];
++    pr.qw0 = b2f(a.qw[l]); pr.qw1 = b2f(a.qw[l + 64]);
++    pr.kw0 = b2f(a.kw[l]); pr.kw1 = b2f(a.kw[l + 64]);
++    pr.c = b2f(a.cosT[ps * 64 + l]); pr.s = b2f(a.sinT[ps * 64 + l]);
++  }
++  const int pbase = split * a.pps;
++  const int pcnt = min(a.pps, np - pbase);
++  for (int i = threadIdx.x; i < pcnt; i += NT) blk_lds[i] = a.bt[(size_t)seq * np + pbase + i];
++  if (a.rss) {
++    if (threadIdx.x == 0) red[0] = a.rss[seq], red[1] = red[2] = red[3] = 0.f;
++  } else {
++    float ss = 0.f;
++    V16 xv[3], rv[3];   // all 6 row loads in flight at once (one round trip)
++#pragma unroll
++    for (int j = 0; j < 3; ++j) {
++      const int c = threadIdx.x + j * NT;
++      xv[j].u = rv[j].u = u4v{0u, 0u, 0u, 0u};
++      if (c < 640) {
++        xv[j].u = *(const u4v*)(a.x + (size_t)seq * 5120 + c * 8);
++        rv[j].u = *(const u4v*)(a.resid + (size_t)seq * 5120 + c * 8);
++      }
++    }
++#pragma unroll
++    for (int j = 0; j < 3; ++j)
++#pragma unroll
++      for (int e = 0; e < 8; ++e) { const float t = rbf2(us2f(xv[j].e[e]) + us2f(rv[j].e[e])); ss += t * t; }
++    ss = wave_sum(ss);
++    if (l == 0) red[w] = ss;
++  }
++  __syncthreads();
++}
++
++template <int DEPTH, int KSQ>
++__device__ __forceinline__ void mk_attn(const MkArgs& a, int Lb, unsigned char* sm, bool pre, MkPre& pr) {
++  constexpr int NW = 4, HKV = 2, G = 8, D = 128, NT = 256;
++  const int splits = a.splits, j8 = Lb >> 3;
++  const int hd = (Lb & 7) + 8 * (j8 / splits), split = j8 % splits;
++  const int seq = hd >> 1, kvh = hd & 1;
++  const int w = threadIdx.x >> 6, l = threadIdx.x & 63, r = l & 15, g = l >> 4;
++  float (*o_lds)[G][D] = (float (*)[G][D])sm;
++  float (*ml_lds)[G][2] = (float (*)[G][2])(sm + 16384);
++  bf16 (*q_lds)[D] = (bf16 (*)[D])(sm + 16640);
++  int* blk_lds = (int*)(sm + 18688);
++  float* red = (float*)(sm + 19712);
++  int* last_flag = (int*)(sm + 19744);
++  const int M = a.m, np = a.np;
++  const int pbase = split * a.pps;
++  const int pcnt = min(a.pps, np - pbase);
++  if (!pre) mk_attn_pre(a, Lb, sm, pr);
++  MK_TS(16);
++  // q-side loads (KSQ fp32 split-K partials per column) are issued before the first KV pages, so they do not queue
++  // behind them (loads return in order); every other prologue operand was loaded by mk_attn_pre
++  // the new token's k and v are written by the one wave that owns the split's last page (it holds that page back
++  // until the write is complete); every other wave may issue all of its first DEPTH pages before the q prologue
++  const bool kvw = split == splits - 1 && w == (pcnt - 1) % NW;
++  float qs[2][2], ks2[2] = {0.f, 0.f}, vs2[2] = {0.f, 0.f};
++  auto qsum = [&](int col) {
++    float t = 0.f;
++#pragma unroll
++    for (int ks = 0; ks < KSQ; ++ks) t += a.qpart[((size_t)ks * M + seq) * 2560 + col];
++    return t;
++  };
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    const int c0 = (kvh * G + w + i * NW) * D;
++    qs[i][0] = qsum(c0 + l); qs[i][1] = qsum(c0 + l + 64);
++  }
++  if (kvw) {
++    const int c0 = (16 + kvh) * D, c1 = (16 + HKV + kvh) * D;
++    ks2[0] = qsum(c0 + l); ks2[1] = qsum(c0 + l + 64);
++    vs2[0] = qsum(c1 + l); vs2[1] = qsum(c1 + l + 64);
++  }
++  const u4v* kbase = (const u4v*)(a.kc + (size_t)kvh * D + (size_t)r * (HKV * D)) + g;
++  const u4v* vbase = (const u4v*)(a.vc + (size_t)kvh * D + (size_t)(g * 4) * (HKV * D)) + r;
++  U16 K[DEPTH][4], V[DEPTH][4];
++  // K rows are loaded 4 tokens x 256 B per instruction (lane l: token 4 i + l / 16, chunk l % 16) and transposed to the
++  // MFMA layout through this wave's 4 KiB slice of o_lds (XOR-swizzled 16 B chunks), not 16 tokens x 64 B per instruction.
++  unsigned short* kt = (unsigned short*)(sm + w * 4096);
++  const u4v* kbase2 = (const u4v*)(a.kc + (size_t)kvh * D + (size_t)(l >> 4) * (HKV * D)) + (l & 15);
++  auto load = [&](U16* kr, U16* vr, int p) {
++    const size_t base = (size_t)blk_lds[p] * (16 * HKV * D / 8);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) kr[i].u = __builtin_nontemporal_load(kbase2 + base + i * 4 * (HKV * D / 8));
++#pragma unroll
++    for (int j = 0; j < 4; ++j) vr[j].u = __builtin_nontemporal_load(vbase + base + j * 32);
++  };
++  // the first pages do not depend on q: issue them before the q prologue (not the page holding the new token, which
++  // the last split's prologue writes: it is never among the first DEPTH pages when n > DEPTH)
++  const int n = pcnt > w ? (pcnt - w + NW - 1) / NW : 0;
++  const bool dp = DEPTH > 1 && n >= DEPTH && n % DEPTH == 0;
++  const bool early = dp || (n > 1 || split != splits - 1);
++  auto issue = [&]() {
++    if (dp) {
++#pragma unroll
++      for (int d = 0; d < DEPTH; ++d) load(K[d], V[d], w + d * NW);
++    } else if (n > 0 && early) {
++      load(K[0], V[0], w);
++    }
++  };
++  // the new-token k/v writers (2 waves of the last split) issue their first pages after the cache write has completed
++  if (!kvw) issue();
++  const float rs = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / 5120) + a.eps);
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    const int hh = w + i * NW;
++    float o1, o2;
++    mk_nr2(rbf(qs[i][0] * rs), rbf(qs[i][1] * rs), pr.qw0, pr.qw1, pr.c, pr.s, a.eps, o1, o2);
++    q_lds[hh][l] = f2b(o1);
++    q_lds[hh][l + 64] = f2b(o2);
++  }
++  MK_TS(21);
++  if (kvw) {
++    float o1, o2;
++    mk_nr2(rbf(ks2[0] * rs), rbf(ks2[1] * rs), pr.kw0, pr.kw1, pr.c, pr.s, a.eps, o1, o2);
++    bf16* dst = a.kc + (size_t)pr.sl * HKV * D + kvh * D;
++    dst[l] = f2b(o1);
++    dst[l + 64] = f2b(o2);
++    bf16* dv = a.vc + (size_t)pr.sl * HKV * D + kvh * D;
++    dv[l] = f2b(rbf(vs2[0] * rs));
++    dv[l + 64] = f2b(rbf(vs2[1] * rs));
++    __builtin_amdgcn_s_waitcnt(0);
++    issue();
++  }
++  MK_TS(22);
++  __syncthreads();
++  MK_TS(17);
++  s4 qb[8];
++  {
++    U16 t[4];
++    if (r < G) {
++      const u4v* qp = (const u4v*)(&q_lds[r][0]);
++#pragma unroll
++      for (int i = 0; i < 4; ++i) t[i].u = qp[i * 4 + g];
++    } else {
++#pragma unroll
++      for (int i = 0; i < 4; ++i) t[i].u = u4v{0u, 0u, 0u, 0u};
++    }
++#pragma unroll
++    for (int kk = 0; kk < 8; ++kk) qb[kk] = t[kk >> 1].h[kk & 1];
++  }
++  f4 o[8];
++#pragma unroll
++  for (int i = 0; i < 8; ++i) o[i] = f4{0.f, 0.f, 0.f, 0.f};
++  float mrun = -INFINITY, lrun = 0.f;
++  const float sl2 = a.sl2;
++  auto compute = [&](const U16* kq0, const U16* vq) {
++    U16 kq[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      const int t = 4 * i + (l >> 4), c = l & 15;
++      *(u4v*)(kt + t * 128 + ((c ^ t) * 8)) = kq0[i].u;
++    }
++    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
++#pragma unroll
++    for (int i = 0; i < 4; ++i) kq[i].u = *(const u4v*)(kt + r * 128 + (((g + 4 * i) ^ r) * 8));
++    f4 s = f4{0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++    for (int kk = 0; kk < 8; ++kk)
++      s = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(kq[kk >> 1].h[kk & 1], qb[kk], s, 0, 0, 0);
++    float mx = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3])) * sl2;
++    mx = fmaxf(mx, __shfl_xor(mx, 16, 64));
++    mx = fmaxf(mx, __shfl_xor(mx, 32, 64));
++    const float mnew = fmaxf(mrun, mx);
++    const float corr = exp2f(mrun - mnew);
++    mrun = mnew;
++    float pv[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) pv[i] = exp2f(s[i] * sl2 - mnew);
++    lrun = lrun * corr + (pv[0] + pv[1]) + (pv[2] + pv[3]);
++    s4 pb;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) { bf16 bb = f2b(pv[i]); pb[i] = *(short*)&bb; }
++#pragma unroll
++    for (int db = 0; db < 8; ++db) {
++      s4 vv;
++#pragma unroll
++      for (int j = 0; j < 4; ++j) vv[j] = vq[j].s[db];
++      o[db] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(vv, pb, o[db] * corr, 0, 0, 0);
++    }
++  };
++  if (dp) {
++    for (int j = 0; j < n - DEPTH; j += DEPTH) {
++#pragma unroll
++      for (int d = 0; d < DEPTH; ++d) {
++        compute(K[d], V[d]);
++        load(K[d], V[d], w + (j + d + DEPTH) * NW);
++      }
++    }
++#pragma unroll
++    for (int d = 0; d < DEPTH; ++d) compute(K[d], V[d]);
++  } else {
++    for (int j = 0; j < n; ++j) {
++      if (j > 0 || !early) load(K[0], V[0], w + j * NW);
++      compute(K[0], V[0]);
++    }
++  }
++  MK_TS(18);
++  lrun += __shfl_xor(lrun, 16, 64);
++  lrun += __shfl_xor(lrun, 32, 64);
++  if (r < G) {
++#pragma unroll
++    for (int db = 0; db < 8; ++db)
++#pragma unroll
++      for (int i = 0; i < 4; ++i) o_lds[w][r][(g * 4 + i) * 8 + db] = o[db][i];
++    if (g == 0) { ml_lds[w][r][0] = mrun; ml_lds[w][r][1] = lrun; }
++  }
++  __syncthreads();
++  constexpr int PER = G * D / NT;
++  const int h = threadIdx.x / (D / PER), d0 = (threadIdx.x % (D / PER)) * PER;
++  float Mx = -INFINITY;
++#pragma unroll
++  for (int ww = 0; ww < NW; ++ww) Mx = fmaxf(Mx, ml_lds[ww][h][0]);
++  float L = 0.f, acc[PER];
++#pragma unroll
++  for (int i = 0; i < PER; ++i) acc[i] = 0.f;
++#pragma unroll
++  for (int ww = 0; ww < NW; ++ww) {
++    const float mw = ml_lds[ww][h][0];
++    const float f = mw == -INFINITY ? 0.f : exp2f(mw - Mx);
++    L += ml_lds[ww][h][1] * f;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) acc[i] += o_lds[ww][h][d0 + i] * f;
++  }
++  bf16* op = (bf16*)a.attn + ((size_t)seq * HKV * G + kvh * G + h) * D + d0;
++  if (splits == 1) {
++    const float il = 1.f / L;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) op[i] = f2b(acc[i] * il);
++    return;
++  }
++  const size_t pidx = ((size_t)seq * HKV + kvh) * splits;
++  typedef float fP __attribute__((ext_vector_type(PER)));
++  {
++    fP t;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) t[i] = acc[i];
++    *(fP*)(a.part_o + ((pidx + split) * G + h) * D + d0) = t;
++  }
++  if (d0 == 0) *(float2*)(a.part_ml + ((pidx + split) * G + h) * 2) = make_float2(Mx, L);
++  __builtin_amdgcn_s_waitcnt(0);
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    __builtin_amdgcn_s_waitcnt(0);
++    // fence-free publication assumes all splits of (seq, kvh) run on this XCD (linear id % 8); verify, else fence
++    const unsigned xcc = __builtin_amdgcn_s_getreg((3 << 11) | (0 << 6) | 20) & 7;
++    if (!a.uncp && xcc != (blockIdx.x & 7)) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    const int prev = __hip_atomic_fetch_add(a.cnt + seq * HKV + kvh, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    *last_flag = (prev == splits - 1);
++  }
++  __syncthreads();
++  MK_TS(19);
++  if (!*last_flag) return;
++  if (!a.uncp) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");   // split partials in uncached memory need no acquire
++  constexpr int CH = 8;
++  float MM = -INFINITY, LL = 0.f, a2[PER];
++#pragma unroll
++  for (int i = 0; i < PER; ++i) a2[i] = 0.f;
++  for (int s0 = 0; s0 < splits; s0 += CH) {
++    float2 mlv[CH];
++    fP pv[CH];
++#pragma unroll
++    for (int c = 0; c < CH; ++c) {
++      const int sp = s0 + c < splits ? s0 + c : s0;
++      mlv[c] = *(const float2*)(a.part_ml + ((pidx + sp) * G + h) * 2);
++      pv[c] = *(const fP*)(a.part_o + ((pidx + sp) * G + h) * D + d0);
++    }
++    float cm = MM;
++#pragma unroll
++    for (int c = 0; c < CH; ++c) if (s0 + c < splits) cm = fmaxf(cm, mlv[c].x);
++    const float fo = MM == -INFINITY ? 0.f : exp2f(MM - cm);
++    LL *= fo;
++#pragma unroll
++    for (int i = 0; i < PER; ++i) a2[i] *= fo;
++#pragma unroll
++    for (int c = 0; c < CH; ++c) {
++      if (s0 + c < splits) {
++        const float2 ml = mlv[c];
++        const float f = ml.x == -INFINITY ? 0.f : exp2f(ml.x - cm);
++        LL += ml.y * f;
++#pragma unroll
++        for (int i = 0; i < PER; ++i) a2[i] += pv[c][i] * f;
++      }
++    }
++    MM = cm;
++  }
++  const float il = 1.f / LL;
++#pragma unroll
++  for (int i = 0; i < PER; ++i) op[i] = f2b(a2[i] * il);
++  if (threadIdx.x == 0) a.cnt[seq * HKV + kvh] = 0;
++  MK_TS(20);
++}
++
++__device__ __forceinline__ void mk_post(const MkArgs& a, int row, float (&av)[3][8], const V16 (&rsv)[3], const V16 (&wpv)[3], float* red) {
++  constexpr int NT = MK_NT, NC = 3, NCH = AR_H / 8;
++  const int tid = threadIdx.x;
++  float ss = 0.f;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const int c = tid + j * NT;
++    if (c < NCH) {
++      V16 ro;
++#pragma unroll
++      for (int e = 0; e < 8; e++) {
++        const float rv = rbf2(av[j][e] + us2f(rsv[j].e[e]));
++        ro.e[e] = f2us(rv);
++        av[j][e] = rv;
++        ss += rv * rv;
++      }
++      *(u4v*)(a.rout + (size_t)row * AR_H + c * 8) = ro.u;
++    }
++  }
++  ss = wave_sum(ss);
++  if ((tid & 63) == 0) red[tid >> 6] = ss;
++  __syncthreads();
++  const float rsn = rsqrtf((red[0] + red[1] + red[2] + red[3]) / AR_H + a.eps);
++  float am = 0.f;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const int c = tid + j * NT;
++    if (c < NCH) {
++#pragma unroll
++      for (int e = 0; e < 8; e++) { av[j][e] = av[j][e] * rsn * us2f(wpv[j].e[e]); am = fmaxf(am, fabsf(av[j][e])); }
++    }
++  }
++  am = wave_max(am);
++  __syncthreads();
++  if ((tid & 63) == 0) red[tid >> 6] = am;
++  __syncthreads();
++  am = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
++  const float sc = fmaxf(am, 1e-12f) / 240.f;
++  const float isc = 1.f / sc;
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const int c = tid + j * NT;
++    if (c < NCH) {
++      float t[8];
++#pragma unroll
++      for (int e = 0; e < 8; e++) t[e] = fminf(fmaxf(av[j][e] * isc, -240.f), 240.f);
++      unsigned lo = 0, hi = 0;
++      lo = __builtin_amdgcn_cvt_pk_fp8_f32(t[0], t[1], lo, false);
++      lo = __builtin_amdgcn_cvt_pk_fp8_f32(t[2], t[3], lo, true);
++      hi = __builtin_amdgcn_cvt_pk_fp8_f32(t[4], t[5], hi, false);
++      hi = __builtin_amdgcn_cvt_pk_fp8_f32(t[6], t[7], hi, true);
++      *(uint2*)(a.q8 + (size_t)row * AR_H + c * 8) = make_uint2(lo, hi);
++    }
++  }
++  if (tid == 0) a.s[row] = sc;
++  MK_TR(row, 3);
++}
++
++#define MK_TF 1536   // tile flags from src: flag[MK_TF + src * 80 + nt]
++#define MK_AGT 1856  // gathered-tile flags: flag[MK_AGT + nt]
++// o_proj tile epilogue with the reduce-scatter/all-gather of that 64-col tile: the last of the MK_KSO split-K items of
++// tile nt sums the fp32 partials to bf16; non-owner ranks push the tile to the owner (nt & 3); the owner waits for the
++// 3 peers' tiles, sums in rank order, rounds to bf16 and pushes the sum to every rank's ag (incl. itself).
++template <int MB>
++__device__ __forceinline__ void mk_otile(const MkArgs& a, int nt, unsigned ep, unsigned char* sm) {
++  constexpr int NP = (MB * 16 + 31) / 32;
++  int* last = (int*)(sm + MK_SMEM - 16);
++  const int tid = threadIdx.x, rank = a.rank, M = a.m;
++  const Ar2Ptrs& P = a.P;
++  asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
++  __syncthreads();
++  if (tid == 0) {
++    // opart in uncached memory (a.unc): its stores are complete at vmcnt(0), no L2 writeback needed
++    if (!a.unc) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
++    const int prev = __hip_atomic_fetch_add(a.ocnt + nt, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++    *last = prev == MK_KSO - 1;
++  }
++  __syncthreads();
++  if (!*last) return;
++  if (!a.unc) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++  if (tid == 0) a.ocnt[nt] = 0;
++  MK_TS(11);
++  const int c = nt * 64 + (tid & 7) * 8, r0 = tid >> 3;
++  const int owner = nt & 3;
++  V16 mine[NP];
++#pragma unroll
++  for (int p = 0; p < NP; ++p) {
++    const int row = r0 + p * 32;
++    if (row < M) {
++      f4 lo = f4{0.f, 0.f, 0.f, 0.f}, hi = lo;
++#pragma unroll
++      for (int ks = 0; ks < MK_KSO; ++ks) {
++        const float* q = a.opart + ((size_t)ks * M + row) * AR_H + c;
++        lo += *(const f4*)q;
++        hi += *(const f4*)(q + 4);
++      }
++#pragma unroll
++      for (int e = 0; e < 4; ++e) { mine[p].e[e] = f2us(lo[e]); mine[p].e[e + 4] = f2us(hi[e]); }
++    }
++  }
++  if (a.artile == 2) {   // one-shot: push the tile to every rank (incl. self); each rank's final rows sum the 4 sources
++#pragma unroll
++    for (int p = 0; p < NP; ++p) {
++      const int row = r0 + p * 32;
++      if (row < M) {
++#pragma unroll
++        for (int d = 0; d < 4; ++d) {
++          const int dd = (rank + d) & 3;
++          // parity half (rows + 128 on odd calls): a fast rank's next-call push never lands on rows a peer still reads
++          __builtin_nontemporal_store(mine[p].u, (u4v*)(P.rs[dd] + ((size_t)rank * AR_MAXM + row + (ep & 1) * 128) * AR_H + c));
++        }
++      }
++    }
++    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
++    __syncthreads();
++    if (tid < 4) __hip_atomic_store(P.flag[tid] + MK_TF + rank * 80 + nt, ep, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    MK_TS(15);
++    return;
++  }
++  if (owner != rank) {
++#pragma unroll
++    for (int p = 0; p < NP; ++p) {
++      const int row = r0 + p * 32;
++      if (row < M) __builtin_nontemporal_store(mine[p].u, (u4v*)(P.rs[owner] + ((size_t)rank * AR_MAXM + row) * AR_H + c));
++    }
++    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
++    __syncthreads();
++    if (tid == 0) __hip_atomic_store(P.flag[owner] + MK_TF + rank * 80 + nt, ep, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++    MK_TS(15);
++    return;
++  }
++  if (tid < 4 && tid != rank) {
++    while ((int)(__hip_atomic_load(P.flag[rank] + MK_TF + tid * 80 + nt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - ep) < 0)
++      __builtin_amdgcn_s_sleep(1);
++  }
++  __syncthreads();
++  MK_TS(6);
++#pragma unroll
++  for (int p = 0; p < NP; ++p) {
++    const int row = r0 + p * 32;
++    if (row < M) {
++      float av[8];
++#pragma unroll
++      for (int e = 0; e < 8; e++) av[e] = 0.f;
++#pragma unroll
++      for (int rr = 0; rr < 4; rr++) {
++        V16 v;
++        if (rr == rank) v = mine[p];
++        else v.u = __builtin_nontemporal_load((const u4v*)(P.rs[rank] + ((size_t)rr * AR_MAXM + row) * AR_H + c));
++#pragma unroll
++        for (int e = 0; e < 8; e++) av[e] += us2f(v.e[e]);
++      }
++      V16 sb;
++#pragma unroll
++      for (int e = 0; e < 8; e++) sb.e[e] = f2us(av[e]);
++#pragma unroll
++      for (int d = 0; d < 4; d++) __builtin_nontemporal_store(sb.u, (u4v*)(P.ag[d] + (size_t)row * AR_H + c));
++    }
++  }
++  asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
++  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
++  __syncthreads();
++  if (tid < 4) __hip_atomic_store(P.flag[tid] + MK_AGT + nt, ep, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  MK_TS(15);
++}
++
++// final row: wait for all 80 gathered tiles, rout = ar + resid1, RMSNorm * w_post, fp8 quant
++__device__ __forceinline__ void mk_frow(const MkArgs& a, int row, unsigned ep, unsigned char* sm) {
++  constexpr int NT = MK_NT, NC = 3, NCH = AR_H / 8;
++  float* red = (float*)sm;
++  const int tid = threadIdx.x, rank = a.rank;
++  const Ar2Ptrs& P = a.P;
++  V16 rsv[NC], wpv[NC];
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const int c = tid + j * NT;
++    if (c < NCH) {
++      V16 xv, rv;
++      xv.u = *(const u4v*)(a.x + (size_t)row * AR_H + c * 8);
++      rv.u = *(const u4v*)(a.resid + (size_t)row * AR_H + c * 8);
++#pragma unroll
++      for (int e = 0; e < 8; ++e) rsv[j].e[e] = f2us(us2f(xv.e[e]) + us2f(rv.e[e]));
++      wpv[j].u = *(const u4v*)(a.w_post + c * 8);
++    }
++  }
++  MK_TR(row, 1);
++  const bool os = a.artile == 2;
++  {   // tile flags checked in parallel (one uncached load latency per round): 80 gathered tiles, or 4 x 80 pushed tiles
++    const int nf = os ? 320 : 80;
++    bool rdy = tid >= nf, rdy2 = tid + 256 >= nf;
++    const unsigned* fb = P.flag[rank] + (os ? MK_TF : MK_AGT);
++    for (;;) {
++      if (!rdy) rdy = (int)(__hip_atomic_load(fb + tid, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - ep) >= 0;
++      if (!rdy2) rdy2 = (int)(__hip_atomic_load(fb + tid + 256, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - ep) >= 0;
++      if (__syncthreads_and(rdy && rdy2)) break;
++      __builtin_amdgcn_s_sleep(1);
++    }
++  }
++  MK_TR(row, 2);
++  float av[NC][8];
++  if (os) {
++#pragma unroll
++    for (int j = 0; j < NC; j++)
++#pragma unroll
++      for (int e = 0; e < 8; e++) av[j][e] = 0.f;
++#pragma unroll
++    for (int rr = 0; rr < 4; rr++) {
++#pragma unroll
++      for (int j = 0; j < NC; j++) {
++        const int c = tid + j * NT;
++        if (c < NCH) {
++          V16 v;
++          v.u = __builtin_nontemporal_load((const u4v*)(P.rs[rank] + ((size_t)rr * AR_MAXM + row + (ep & 1) * 128) * AR_H + c * 8));
++#pragma unroll
++          for (int e = 0; e < 8; e++) av[j][e] += us2f(v.e[e]);
++        }
++      }
++    }
++#pragma unroll
++    for (int j = 0; j < NC; j++)
++#pragma unroll
++      for (int e = 0; e < 8; e++) av[j][e] = rbf2(av[j][e]);
++  } else {
++#pragma unroll
++    for (int j = 0; j < NC; j++) {
++      const int c = tid + j * NT;
++      if (c < NCH) {
++        V16 v;
++        v.u = __builtin_nontemporal_load((const u4v*)(P.ag[rank] + (size_t)row * AR_H + c * 8));
++#pragma unroll
++        for (int e = 0; e < 8; e++) av[j][e] = us2f(v.e[e]);
++      }
++    }
++  }
++  if (a.rss && tid == 0) a.rss[row] = 0.f;   // every attention read of this call is behind barrier 2
++  mk_post(a, row, av, rsv, wpv, red);
++}
++
++// two-shot AR + residual add + RMSNorm + fp8 quant of one row (ar2_norm_quant_kernel with 256 threads, the bf16
++// o row summed from the o_proj split-K partials, resid1 recomputed from x + resid)
++__device__ __forceinline__ void mk_ar(const MkArgs& a, int row, unsigned char* sm) {
++  constexpr int NT = MK_NT, NC = 3, NCH = AR_H / 8;
++  float* red = (float*)sm;
++  unsigned* s_new = (unsigned*)(sm + 64);
++  const int tid = threadIdx.x, rank = a.rank, M = a.m;
++  const Ar2Ptrs& P = a.P;
++  const int owner = (row >> a.osh) & 3;
++  MK_TR(row, 0);
++  __syncthreads();
++  if (tid == 0) *s_new = __hip_atomic_load(P.flag[rank] + AR2_EPO + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) + 1u;
++  V16 mine[NC], rsv[NC], wpv[NC];
++#pragma unroll
++  for (int j = 0; j < NC; j++) {
++    const int c = tid + j * NT;
++    if (c < NCH) {
++      f4 lo = f4{0.f, 0.f, 0.f, 0.f}, hi = lo;
++#pragma unroll
++      for (int ks = 0; ks < MK_KSO; ++ks) {
++        const float* p = a.opart + ((size_t)ks * M + row) * AR_H + c * 8;
++        lo += *(const f4*)p;
++        hi += *(const f4*)(p + 4);
++      }
++#pragma unroll
++      for (int e = 0; e < 4; ++e) { mine[j].e[e] = f2us(lo[e]); mine[j].e[e + 4] = f2us(hi[e]); }
++      V16 xv, rv;
++      xv.u = *(const u4v*)(a.x + (size_t)row * AR_H + c * 8);
++      rv.u = *(const u4v*)(a.resid + (size_t)row * AR_H + c * 8);
++#pragma unroll
++      for (int e = 0; e < 8; ++e) rsv[j].e[e] = f2us(us2f(xv.e[e]) + us2f(rv.e[e]));
++      wpv[j].u = *(const u4v*)(a.w_post + c * 8);
++    }
++  }
++  __syncthreads();
++  MK_TR(row, 1);
++  const unsigned nw = *s_new;
++  float av[NC][8];
++#pragma unroll
++  for (int j = 0; j < NC; j++)
++#pragma unroll
++    for (int e = 0; e < 8; e++) av[j][e] = 0.f;
++  if (owner != rank) {
++    const size_t woff = ((size_t)rank * AR_MAXM + row) * AR_H;
++#pragma unroll
++    for (int j = 0; j < NC; j++) {
++      const int c = tid + j * NT;
++      if (c < NCH) __builtin_nontemporal_store(mine[j].u, (u4v*)(P.rs[owner] + woff + c * 8));
++    }
++    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
++    __syncthreads();
++    if (tid == 0) {
++      __hip_atomic_store(P.flag[owner] + rank * AR_MAXM + row, nw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++      while (__hip_atomic_load(P.flag[rank] + AR2_AGF + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < nw)
++        __builtin_amdgcn_s_sleep(1);
++    }
++    __syncthreads();
++    MK_TR(row, 2);
++#pragma unroll
++    for (int j = 0; j < NC; j++) {
++      const int c = tid + j * NT;
++      if (c < NCH) {
++        V16 v;
++        v.u = __builtin_nontemporal_load((const u4v*)(P.ag[rank] + (size_t)row * AR_H + c * 8));
++#pragma unroll
++        for (int e = 0; e < 8; e++) av[j][e] = us2f(v.e[e]);
++      }
++    }
++  } else {
++    if (tid < 4 && tid != rank) {
++      while (__hip_atomic_load(P.flag[rank] + tid * AR_MAXM + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < nw)
++        __builtin_amdgcn_s_sleep(1);
++    }
++    __syncthreads();
++    MK_TR(row, 2);
++#pragma unroll
++    for (int rr = 0; rr < 4; rr++) {
++#pragma unroll
++      for (int j = 0; j < NC; j++) {
++        const int c = tid + j * NT;
++        if (c < NCH) {
++          V16 v;
++          if (rr == rank) v = mine[j];
++          else v.u = __builtin_nontemporal_load((const u4v*)(P.rs[rank] + ((size_t)rr * AR_MAXM + row) * AR_H + c * 8));
++#pragma unroll
++          for (int e = 0; e < 8; e++) av[j][e] += us2f(v.e[e]);
++        }
++      }
++    }
++    V16 sb[NC];
++#pragma unroll
++    for (int j = 0; j < NC; j++)
++#pragma unroll
++      for (int e = 0; e < 8; e++) { sb[j].e[e] = f2us(av[j][e]); av[j][e] = us2f(sb[j].e[e]); }
++#pragma unroll
++    for (int rr = 1; rr < 4; rr++) {
++      const int dst = (rank + rr) & 3;
++#pragma unroll
++      for (int j = 0; j < NC; j++) {
++        const int c = tid + j * NT;
++        if (c < NCH) __builtin_nontemporal_store(sb[j].u, (u4v*)(P.ag[dst] + (size_t)row * AR_H + c * 8));
++      }
++    }
++    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
++    __syncthreads();
++    if (tid < 4 && tid != rank) __hip_atomic_store(P.flag[tid] + AR2_AGF + row, nw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  }
++  if (tid == 0) __hip_atomic_store(P.flag[rank] + AR2_EPO + row, nw, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
++  mk_post(a, row, av, rsv, wpv, red);
++}
++
++template <int MB, int KL, int DEPTH, int KLO, int MK_KSQ>
++__global__ __launch_bounds__(MK_NT, 2) void mk_kernel(MkArgs a) {
++  // MK_KSQ: QKV split-K (K chunk 5120 / MK_KSQ; 40 * MK_KSQ items)
++  __shared__ u4v smem_v[MK_SMEM / 16];
++  unsigned char* sm = (unsigned char*)smem_v;
++  unsigned short* lds = (unsigned short*)sm;
++  const int G = gridDim.x;
++  MK_TS(0);
++  // o_proj items live on the last 320 CTAs; when the attention items fit below them (m8/m64) these CTAs load their
++  // o_proj weight tile into registers before the attention phase, so the o_proj phase only waits for A (attn).
++  constexpr int NOI = 80 * MK_KSO;
++  const int nai = a.splits * 2 * a.m;
++  const int OB = G - NOI;
++  const bool opre = nai <= OB && !(a.mode & 16);
++  const int oit = (int)blockIdx.x - (opre ? OB : 0);
++  const bool hasO = oit >= 0 && oit < NOI;
++  // 1: QKV (item = 64-col tile x k chunk; k chunk = item & 7 = XCD of the CTA, so each XCD reads one x/resid slice)
++  for (int it = blockIdx.x; it < 40 * MK_KSQ; it += G) {
++    const int nt = it / MK_KSQ, ks = it % MK_KSQ;
++    U16 wq[5120 / MK_KSQ / 32];
++    mk_gemm<MB, KL, 5120 / MK_KSQ / 32, true, (MB <= 4)>(a, a.wqkv, 5120, 2560, nt * 64, ks * (5120 / MK_KSQ), a.qpart + (size_t)ks * a.m * 2560, lds, wq, false);
++  }
++  MK_TS(1);
++  if (a.mode & 1) return;
++  unsigned ep;
++  // barrier 1 publishes only the QKV split-K partials; in uncached memory (a.uncq) they are complete at vmcnt(0), so the
++  // arrival skips the agent-scope release fence (an L2 writeback that cost ~7 us at m8 and ~4.5 us at m64)
++  const bool rel1 = !a.uncq;
++  // mode 2048: the data published by a fence-free barrier lives in uncached memory, so the waiters skip the acquire too
++  const bool acq1 = !(a.uncq && (a.mode & 2048)), acq2 = !((a.mode & 1024) && (a.mode & 2048));
++  if (opre && hasO) {
++    // o_proj CTA with no attention item: the weight tile is held in registers across the attention phase.  This path
++    // is disjoint from the attention path, so the held registers do not add to the attention live ranges.
++    U16 wo_r[512 / 32];
++    if (!(a.mode & 512) && (int)blockIdx.x >= 40 * MK_KSQ) {   // no QKV item: load the weight tile while QKV runs (m8: -4.5 us)
++      const unsigned g1 = mk_bar_arrive(a.bar, rel1);
++      if (MB <= 4) mk_wload2<512 / 32>(a.wo, 2048, (oit / MK_KSO) * 64, (oit % MK_KSO) * 512, wo_r);
++      else mk_wload<512 / 32>(a.wo, 2048, (oit / MK_KSO) * 64, (oit % MK_KSO) * 512, wo_r);
++      mk_bar_wait(a.bar, g1, acq1);
++      MK_TS(2);
++    } else {
++      mk_barrier(a.bar, rel1, acq1);
++      MK_TS(2);
++      if (MB <= 4) mk_wload2<512 / 32>(a.wo, 2048, (oit / MK_KSO) * 64, (oit % MK_KSO) * 512, wo_r);
++      else mk_wload<512 / 32>(a.wo, 2048, (oit / MK_KSO) * 64, (oit % MK_KSO) * 512, wo_r);
++    }
++    MK_TS(3);
++    ep = mk_barrier(a.bar + 1024, !(a.mode & 1024), acq2);
++    MK_TS(4);
++    const int nt = oit / MK_KSO, ks = oit % MK_KSO;
++    mk_gemm<MB, KLO, 512 / 32, false, (MB <= 4)>(a, a.wo, 2048, 5120, nt * 64, ks * 512, a.opart + (size_t)ks * a.m * 5120, lds, wo_r, true);
++    if (a.artile) mk_otile<MB>(a, nt, ep, sm);
++  } else {
++    // (running the attention pre-prologue before barrier 1, or between a split arrive/wait, measured slower)
++    MkPre pr;
++    mk_barrier(a.bar, rel1, acq1);
++    MK_TS(2);
++    // 2: attention
++    for (int it = blockIdx.x; it < nai; it += G) mk_attn<DEPTH, MK_KSQ>(a, it, sm, false, pr);
++    MK_TS(3);
++    if (a.mode & 2) return;
++    // 3: o_proj; the weight tile is loaded as soon as this CTA's attention items are done (overlaps the attention tail
++    // of other CTAs and barrier 2)
++    U16 wo_r[512 / 32];
++    const bool late = !(a.mode & 64);
++    if (hasO && late) {
++      if (MB <= 4) mk_wload2<512 / 32>(a.wo, 2048, (oit / MK_KSO) * 64, (oit % MK_KSO) * 512, wo_r);
++      else mk_wload<512 / 32>(a.wo, 2048, (oit / MK_KSO) * 64, (oit % MK_KSO) * 512, wo_r);
++    }
++    ep = mk_barrier(a.bar + 1024, !(a.mode & 1024), acq2);
++    MK_TS(4);
++    if (hasO) {
++      const int nt = oit / MK_KSO, ks = oit % MK_KSO;
++      mk_gemm<MB, KLO, 512 / 32, false, (MB <= 4)>(a, a.wo, 2048, 5120, nt * 64, ks * 512, a.opart + (size_t)ks * a.m * 5120, lds, wo_r, late);
++      if (a.artile) mk_otile<MB>(a, nt, ep, sm);
++    }
++  }
++  if (a.artile) {
++    MK_TS(5);
++    // 4': final rows on the CTAs without an o_proj item, gated on the 80 gathered-tile flags (no grid barrier)
++    const int fb = opre ? 0 : NOI;
++    for (int row = (int)blockIdx.x - fb; row >= 0 && row < a.m && !hasO; row += G - NOI) {
++      MK_TR(row, 0);
++      mk_frow(a, row, ep, sm);
++    }
++    MK_TS(7);
++    return;
++  }
++  MK_TS(5);
++  if (a.mode & 4) return;
++  mk_barrier(a.bar + 2048);
++  MK_TS(6);
++  // 4: all-reduce + add + norm + quant
++  for (int it = blockIdx.x; it < a.m; it += G) mk_ar(a, it, sm);
++  MK_TS(7);
++}
++
++template <int MB, int KL, int DEPTH, int KLO, int KSQ>
++static int mk_occ() {
++  int nb = 0;
++  hipOccupancyMaxActiveBlocksPerMultiprocessor(&nb, (const void*)mk_kernel<MB, KL, DEPTH, KLO, KSQ>, MK_NT, 0);
++  return nb;
++}
++
++template <int MB, int KL, int DEPTH, int KLO, int KSQ>
++static void mk_launch(int grid, hipStream_t st, const MkArgs& a) {
++  hipLaunchKernelGGL((mk_kernel<MB, KL, DEPTH, KLO, KSQ>), dim3(grid), dim3(MK_NT), 0, st, a);
++}
++
++// t: x, resid, w_in, wqkv, wo, w_post, qw, kw, cos, sin, pos, slot, kc, vc, bt, qpart, opart, part_o, part_ml, attn,
++//    cnt, bar, rout, q8, s
++// iv: rank, splits, osh, grid, mode
++int64_t mega(std::vector<torch::Tensor> t, std::vector<int64_t> flags, std::vector<int64_t> rs, std::vector<int64_t> ag,
++             std::vector<int64_t> iv, double eps, double scale) {
++  MkArgs a{};
++  auto U = [&](int i) { return (const unsigned short*)t[i].data_ptr(); };
++  a.x = U(0); a.resid = U(1); a.w_in = U(2); a.wqkv = U(3); a.wo = U(4); a.w_post = U(5);
++  a.qw = (const bf16*)t[6].data_ptr(); a.kw = (const bf16*)t[7].data_ptr();
++  a.cosT = (const bf16*)t[8].data_ptr(); a.sinT = (const bf16*)t[9].data_ptr();
++  a.pos = t[10].data_ptr<int64_t>(); a.slot = t[11].data_ptr<int64_t>();
++  a.kc = (bf16*)t[12].data_ptr(); a.vc = (bf16*)t[13].data_ptr();
++  a.bt = t[14].data_ptr<int>();
++  a.qpart = t[15].data_ptr<float>(); a.opart = t[16].data_ptr<float>();
++  a.part_o = t[17].data_ptr<float>(); a.part_ml = t[18].data_ptr<float>();
++  a.attn = (unsigned short*)t[19].data_ptr();
++  a.cnt = t[20].data_ptr<int>(); a.bar = (unsigned*)t[21].data_ptr();
++  a.ocnt = t[20].data_ptr<int>() + 2 * 256;
++  a.rss = (t[20].numel() >= 1024 + 256 && a.artile) ? (float*)(t[20].data_ptr<int>() + 1024) : nullptr;
++  a.artile = (int)iv[5];
++  a.unc = 0;
++  if (iv.size() > 6 && iv[6]) { a.opart = (float*)iv[6]; a.unc = 1; }
++  if (iv.size() > 8 && iv[8]) a.qpart = (float*)iv[8], a.uncq = 1;
++  // mode 1024: the attention output goes to uncached memory (iv[10]), so barrier 2 needs no L2 writeback
++  if (iv.size() > 10 && iv[10] && (iv[4] & 1024)) a.attn = (unsigned short*)iv[10];
++  else iv[4] &= ~1024LL;
++  // attention split partials (part_o, part_ml) in uncached memory: the split combine needs no release/acquire
++  if (iv.size() > 12 && iv[11] && iv[12]) a.part_o = (float*)iv[11], a.part_ml = (float*)iv[12], a.uncp = 1;
++  a.dbg = t.size() > 25 ? (unsigned long long*)t[25].data_ptr() : nullptr;
++  a.rout = (unsigned short*)t[22].data_ptr(); a.q8 = (uint8_t*)t[23].data_ptr(); a.s = t[24].data_ptr<float>();
++  for (int r = 0; r < 4; r++) {
++    a.P.flag[r] = (unsigned*)flags[r]; a.P.rs[r] = (unsigned short*)rs[r]; a.P.ag[r] = (unsigned short*)ag[r];
++  }
++  const int m = t[0].size(0);
++  a.m = m; a.rank = (int)iv[0]; a.splits = (int)iv[1]; a.osh = (int)iv[2]; a.mode = (int)iv[4];
++  a.np = t[14].size(1);
++  a.pps = (a.np + a.splits - 1) / a.splits;
++  a.eps = (float)eps; a.sl2 = (float)(scale * 1.4426950408889634);
++  TORCH_CHECK(a.pps <= 256 && a.pps * (a.splits - 1) < a.np && (2 * m) % 8 == 0 && m <= AR_MAXM);
++  TORCH_CHECK(t[16].numel() >= (int64_t)MK_KSO * m * 5120);
++  TORCH_CHECK(a.splits == 1 || (t[17].numel() >= (int64_t)m * 2 * a.splits * 8 * 128 && t[20].numel() >= 2 * m));
++  int grid = (int)iv[3];
++  TORCH_CHECK(a.artile != 2 || m <= 128, "one-shot tile AR needs m <= 128 (parity halves)");
++  TORCH_CHECK(!a.artile || (grid > 80 * MK_KSO && t[20].numel() >= 2 * 256 + 80));
++  int cus = 0;
++  hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, 0);
++  auto st = at::hip::getCurrentHIPStream();
++  int occ = 0;
++  const int dep = iv.size() > 7 ? (int)iv[7] : 1;
++  const int ksq = iv.size() > 9 ? (int)iv[9] : 0;
++#define MK_GO(...) { occ = mk_occ<__VA_ARGS__>(); TORCH_CHECK(grid <= occ * cus, "grid not co-resident"); mk_launch<__VA_ARGS__>(grid, st, a); }
++  TORCH_CHECK(t[15].numel() >= (int64_t)(ksq ? ksq : 16) * m * 2560 || iv.size() > 8 && iv[8]);
++  if (m <= 16 && dep == 4) MK_GO(1, 640, 4, 512, 8)
++  else if (m <= 16 && dep == 2) {
++    if (ksq == 10) MK_GO(1, 512, 2, 512, 10)
++    else MK_GO(1, 640, 2, 512, 8)
++  }
++  else if (m <= 16) MK_GO(1, 640, 1, 512, 8)
++  else if (m <= 64 && dep == 2) {
++    if (ksq == 10) MK_GO(4, 128, 2, 128, 10)
++    else MK_GO(4, 128, 2, 128, 8)
++  }
++  else if (m <= 64) MK_GO(4, 128, 1, 128, 8)
++  else if (ksq == 10) MK_GO(16, 32, 1, 32, 10)
++  else MK_GO(16, 32, 1, 32, 16)
++#undef MK_GO
++  return occ * cus;
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
++  mod.def("mega", &mega);
++  mod.def("alloc_uncached", &alloc_uncached);
++  mod.def("ipc_handle", &ipc_handle);
++  mod.def("ipc_open", &ipc_open);
++}
+diff --git a/kernel_src/mk_build.py b/kernel_src/mk_build.py
+new file mode 100644
+index 0000000..cf9aa04
+--- /dev/null
++++ b/kernel_src/mk_build.py
+@@ -0,0 +1,14 @@
++import os
++from torch.utils.cpp_extension import load
++
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_mod = None
++
++
++def ops():
++    global _mod
++    if _mod is None:
++        os.environ["PYTORCH_ROCM_ARCH"] = "gfx942"
++        _mod = load(name="mk_ops", sources=[os.path.join(_HERE, "mk.hip")],
++                    extra_cuda_cflags=["-O3", "--offload-arch=gfx942", "-I" + _HERE], verbose=False)
++    return _mod
+diff --git a/kernel_src/region.py b/kernel_src/region.py
+index c263e65..ba3c416 100644
+--- a/kernel_src/region.py
++++ b/kernel_src/region.py
+@@ -24,46 +24,98 @@ graph_capture() context); first calls per buffer set are eager (lazy init may go
+ ORIGINAL path below (production-style aiter / hipBLASLt / custom AR). Its device kernels per rank depend on the
+ shape: count them with `python3 scripts/task_runner.py kernels --ms 64`.
+ """
++import os
+ import torch
+-import torch.nn.functional as F
+-import aiter
+-from aiter.dist.communication_op import tensor_model_parallel_all_reduce
++from mk_build import ops as _mkops
+ 
+-PART = 256
++# ONE launch per rank: mk.hip mk_kernel = QKV split-K GEMM (input add+RMSNorm folded) | attention (attn2 pages, fused
++# q/k norm + rope + kv write, in-kernel split combine) | o_proj split-K GEMM | two-shot IPC AR + add + norm + fp8 quant,
++# separated by device grid barriers over a co-resident persistent grid.
++_MK = _mkops()
++_MAXM, _H = 256, 5120
++DEPTH = {8: int(os.environ.get("MK_D8", "4")), 64: int(os.environ.get("MK_D64", "2"))}   # attention page prefetch depth
++SPLITS = {8: int(os.environ.get("MK_S8", "16")), 64: int(os.environ.get("MK_S64", "4")), 256: 1}          # attention split-KV per M
++AR2_OSH = {8: 1, 64: 4, 256: 6}         # row owner = (row >> osh) & 3
++GRID = int(os.environ.get("MK_GRID", "608"))
++MODE = int(os.environ.get("MK_MODE", "0"))   # debug: 1/2/4 = stop after phase
++UNC = int(os.environ.get("MK_UNC", "1"))    # 1: o_proj split-K partials in uncached memory (no L2 writeback fences)
++_UNC = {}
++RSS = int(os.environ.get("MK_RSS", "1"))    # 1: input-RMSNorm sum of squares accumulated by the QKV items (cnt[1024:])
++UNCA = int(os.environ.get("MK_UNCA", "1"))  # 1: attention output in uncached memory, barrier 2 without L2 writeback
++NOACQ = int(os.environ.get("MK_NOACQ", "1"))  # 1: barrier waits skip the agent acquire (data in uncached memory)
++UNCP = int(os.environ.get("MK_UNCP", "1"))  # 1: attention split partials in uncached memory (combine without fences)
++UNCQ = int(os.environ.get("MK_UNCQ", "1"))  # 1: QKV split-K partials in uncached memory
++ARTILE = {8: int(os.environ.get("MK_AT8", "1")), 64: int(os.environ.get("MK_AT64", "1")), 256: 1}   # 1: two-shot tiles, 2: one-shot (m <= 128)  # 1: per-o_proj-tile reduce-scatter/all-gather, final rows gated on tile flags
++KSQ = {8: int(os.environ.get("MK_Q8", "8")), 64: int(os.environ.get("MK_Q64", "10")), 256: int(os.environ.get("MK_Q256", "10"))}   # QKV split-K per M
++_BAR = {}   # grid barrier counters, one set per grid size shared by every M (barrier generation = global call index)
++_ST = {}
++DBG = None          # debug: int64 tensor [64, 16384]; each call writes timestamps into slot DBG_I % 64
++DBG_I = 0
++_AR2 = None
++
++
++def _ar2_state(ctx):
++    """IPC uncached buffers for the two-shot AR: per rank [flags 8 KiB | rs 4 src x 256 x 5120 bf16 | ag 256 x 5120 bf16]."""
++    global _AR2
++    if _AR2 is None:
++        import torch.distributed as dist
++        from aiter.dist.parallel_state import get_tp_group
++        torch.cuda.synchronize()
++        rsz = 4 * _MAXM * _H * 2
++        base = _MK.alloc_uncached(8192 + rsz + _MAXM * _H * 2)
++        assert base
++        hs = [None] * ctx["world_size"]
++        dist.all_gather_object(hs, _MK.ipc_handle(base), group=get_tp_group().cpu_group)
++        bases = [base if r == ctx["rank"] else _MK.ipc_open(hs[r]) for r in range(ctx["world_size"])]
++        dist.barrier(group=get_tp_group().cpu_group)
++        _AR2 = ([b for b in bases], [b + 8192 for b in bases], [b + 8192 + rsz for b in bases])
++    return _AR2
++
++
++def _state(m):
++    if m not in _ST:
++        S = SPLITS.get(m, 1)
++        f32 = dict(dtype=torch.float32, device="cuda")
++        _ST[m] = dict(
++            qpart=torch.empty(16 * m * 2560, **f32), opart=torch.empty(4 * m * 5120, **f32),
++            po=torch.empty(max(1, m * 2 * S * 8 * 128), **f32), pml=torch.empty(max(1, m * 2 * S * 16), **f32),
++            cnt=torch.zeros((1024 + 256) if RSS else (2 * 256 + 128), dtype=torch.int32, device="cuda"), S=S)
++    return _ST[m]
+ 
+ 
+ def region(ctx):
+-    hq, hkv, d, eps = ctx["hq"], ctx["hkv"], ctx["d"], ctx["eps"]
+     m = ctx["x"].shape[0]
+-    # 1: residual add + input RMSNorm
+-    aiter.rmsnorm2d_fwd_with_add(ctx["xn"], ctx["x"], ctx["resid"], ctx["resid1"], ctx["w_in"], eps)
+-    # 2: QKV GEMM (hipBLASLt via torch)
+-    qkv = F.linear(ctx["xn"], ctx["wqkv"])
+-    q = qkv[:, :hq * d].unflatten(1, (hq, d))
+-    k = qkv[:, hq * d:(hq + hkv) * d].unflatten(1, (hkv, d))
+-    v = qkv[:, (hq + hkv) * d:].unflatten(1, (hkv, d))
+-    qn, kn = ctx["qn"], ctx["kn"]
+-    qn.copy_(q)
+-    kn.copy_(k)
+-    # 3-4: per-head RMSNorm of q and k
+-    aiter.rmsnorm(qn.view(-1, d), qn.view(-1, d), ctx["qw"], eps)
+-    aiter.rmsnorm(kn.view(-1, d), kn.view(-1, d), ctx["kw"], eps)
+-    # 5: NeoX RoPE on q and k
+-    aiter.rope_cached_positions_2c_fwd_inplace(
+-        qn.view(1, m, hq, d), kn.view(1, m, hkv, d), ctx["cos4"], ctx["sin4"], ctx["pos"].view(1, m), 0, True, False)
+-    # 6: write new k, v into the paged NHD cache
+-    aiter.reshape_and_cache_flash(kn, v, ctx["k"], ctx["v"], ctx["slot"], "auto", ctx["one"], ctx["one"])
+-    # 7-8: paged decode attention, split-KV partials + reduce
+-    P = ctx["ctx_len"] // PART
+-    aiter.paged_attention_ragged(
+-        ctx["attn"], ctx["ws"], qn,
+-        ctx["k"].view(-1, 1, hkv, d), ctx["v"].view(-1, 1, hkv, d), ctx["scale"],
+-        ctx["kv_indptr"], ctx["tok"], ctx["last"], 1, P, None, "auto", "NHD", 0.0,
+-        ctx["one"], ctx["one"], None, PART, 1)
+-    # 9: o_proj GEMM (this rank's partial sum)
+-    o = F.linear(ctx["attn"].view(m, hq * d), ctx["wo"])
+-    # 10: TP all-reduce (aiter dispatcher: custom all-reduce)
+-    ar = tensor_model_parallel_all_reduce(o)
+-    # 11: residual add + post-attention RMSNorm + per-token fp8 quant
+-    aiter.add_rmsnorm_quant(ctx["q8"], ar, ctx["resid1"], ctx["rout"], ctx["s"], ctx["w_post"], eps)
++    flags, rs, ag = _ar2_state(ctx)
++    st = _state(m)
++    if GRID not in _BAR:   # grid barrier counters (generation = count / grid): one set per grid size
++        _BAR[GRID] = torch.zeros(3 * 1024, dtype=torch.int32, device="cuda")
++    t = [ctx["x"], ctx["resid"], ctx["w_in"], ctx["wqkv"], ctx["wo"], ctx["w_post"], ctx["qw"], ctx["kw"],
++         ctx["cos"], ctx["sin"], ctx["pos"], ctx["slot"], ctx["k"], ctx["v"], ctx["bt"], st["qpart"], st["opart"],
++         st["po"], st["pml"], ctx["attn"], st["cnt"], _BAR[GRID], ctx["rout"], ctx["q8"], ctx["s"]]
++    global DBG_I
++    if DBG is not None:
++        t.append(DBG[DBG_I % DBG.shape[0]])
++        DBG_I += 1
++    up = 0
++    if UNC:
++        if "op" not in _UNC:
++            _UNC["op"] = _MK.alloc_uncached(4 * _MAXM * _H * 4)
++        up = _UNC["op"]
++    uq = 0
++    if UNCQ:
++        if "qp" not in _UNC:
++            _UNC["qp"] = _MK.alloc_uncached(16 * _MAXM * 2560 * 4)
++        uq = _UNC["qp"]
++    ua = 0
++    if UNCA:
++        if "ua" not in _UNC:
++            _UNC["ua"] = _MK.alloc_uncached(_MAXM * 2048 * 2)
++        ua = _UNC["ua"]
++    upo = upl = 0
++    if UNCP:
++        if "po" not in _UNC:
++            _UNC["po"] = _MK.alloc_uncached(_MAXM * 2 * 16 * 8 * 128 * 4)
++            _UNC["pl"] = _MK.alloc_uncached(_MAXM * 2 * 16 * 16 * 4)
++        upo, upl = _UNC["po"], _UNC["pl"]
++    _MK.mega(t, flags, rs, ag, [ctx["rank"], st["S"], AR2_OSH.get(m, 0), GRID, MODE | (1024 if UNCA else 0) | (2048 if NOACQ else 0), ARTILE.get(m, 1), up, DEPTH.get(m, 1), uq, KSQ.get(m, 0), ua, upo, upl], ctx["eps"], ctx["scale"])
+     return ctx["q8"], ctx["s"], ctx["rout"]

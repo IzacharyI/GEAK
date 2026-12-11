@@ -1,0 +1,52 @@
+"""mega_kb.py: signature from a case, promote best per rung, exact vs related resolve, and the shipped tree applies."""
+import json
+import os
+import subprocess
+import sys
+
+KB = os.path.join(os.path.dirname(__file__), '..', 'mega_kb.py')
+TREE = os.path.join(os.path.dirname(__file__), '..', '..', 'knowledge', 'mega', 'kb')
+
+
+def run(*a):
+    return json.loads(subprocess.run([sys.executable, KB, *a], capture_output=True, text=True, check=True).stdout)
+
+
+def case(tmp, name, spec, **kw):
+    d = tmp / name
+    d.mkdir()
+    (d / 'meta.json').write_text(json.dumps({'case': spec, 'model': name, **kw}))
+    return str(d)
+
+
+def test_signature_and_resolve(tmp_path):
+    ep8 = case(tmp_path, 'moe8', 'mega_moe_ep8:h=4096,inter=1536,E=128,topk=8,fp8_blockscale')
+    ep4 = case(tmp_path, 'moe4', 'mega_moe_ep4:h=4096,inter=1536,E=128,topk=8,fp8_blockscale')
+    tp2 = case(tmp_path, 'attn', 'mega_attn:h=4096,hq=32,hkv=4,d=128,ctx=4096', tp=2)
+    assert run('sig', '--case', tp2)['signature'] == {'op': 'attn', 'split': 'tp2', 'shape': {
+        'h': '4096', 'hq': '32', 'hkv': '4', 'd': '128', 'ctx': '4096'}}
+    root, p = str(tmp_path / 'kb'), tmp_path / 'p.diff'
+    p.write_text('diff --git a/x b/x\n')
+    assert run('promote', '--root', root, '--case', ep8, '--gfx', 'gfx942', '--patch', str(p), '--launches', '1',
+               '--speedup', '1.5')['written']
+    assert not run('promote', '--root', root, '--case', ep8, '--gfx', 'gfx942', '--patch', str(p), '--launches', '1',
+                   '--speedup', '1.4')['written'], 'a slower version does not replace the rung'
+    same = run('resolve', '--root', root, '--case', ep8, '--gfx', 'gfx942', '--out', str(tmp_path / 'o1'))
+    assert [e['rung'] for e in same['exact']] == [1] and same['related'] == []
+    other = run('resolve', '--root', root, '--case', ep4, '--gfx', 'gfx942', '--out', str(tmp_path / 'o2'))
+    assert other['exact'] == [] and other['related'][0]['signature']['split'] == 'ep8'
+    assert os.path.isfile(os.path.join(other['related'][0]['dir'], 'patch.diff'))
+    assert run('resolve', '--root', root, '--case', tp2, '--gfx', 'gfx942', '--out', str(tmp_path / 'o3'))['related'] == []
+    assert run('resolve', '--root', root, '--case', ep8, '--gfx', 'gfx950', '--out', str(tmp_path / 'o4'))['exact'] == []
+
+
+def test_shipped_tree_is_well_formed():
+    n = 0
+    for dirpath, _, files in os.walk(TREE):
+        if 'meta.json' in files:
+            m = json.load(open(os.path.join(dirpath, 'meta.json')))
+            assert m['signature']['op'] in ('attn', 'moe') and m['model'] and m['speedup'] > 1 and m['launches'] >= 1
+            assert os.path.basename(dirpath) == f"{m['launches']}L"
+            assert os.path.getsize(os.path.join(dirpath, 'patch.diff')) > 0
+            n += 1
+    assert n >= 1
