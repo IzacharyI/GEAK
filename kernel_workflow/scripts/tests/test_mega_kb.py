@@ -50,3 +50,20 @@ def test_shipped_tree_is_well_formed():
             assert os.path.getsize(os.path.join(dirpath, 'patch.diff')) > 0
             n += 1
     assert n >= 1
+
+
+def test_prune_keeps_build_knobs_and_preprocessing(tmp_path):
+    sys.path.insert(0, os.path.dirname(KB))
+    import mega_kb as m
+    src = ['#ifndef XK', '#define XK 0', '#endif', '#ifndef SS2', '#define SS2 0', '#endif',
+           '#if XK', 'dead();', '#else', 'live();', '#endif', '#if SS2', 'two();', '#endif', '#if defined(__HIP__)', 'h();', '#endif']
+    out = m.prune(src, m.defaults(src, {'SS2'}))
+    assert 'dead();' not in out and 'live();' in out and '#if SS2' in out and '#if defined(__HIP__)' in out
+    a, b = tmp_path / 'a.hip', tmp_path / 'b.hip'
+    a.write_text('\n'.join(src))
+    b.write_text('\n'.join(out))
+    if m.preprocess(str(a), [], 'gfx942') is not None:
+        for defs in ([], ['SS2=1']):
+            assert m.preprocess(str(a), defs, 'gfx942') == m.preprocess(str(b), defs, 'gfx942')
+        b.write_text('\n'.join(out).replace('live();', 'other();'))
+        assert m.preprocess(str(a), [], 'gfx942') != m.preprocess(str(b), [], 'gfx942')

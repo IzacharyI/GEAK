@@ -4,6 +4,12 @@
  "launches": 1,
  "max_error": null,
  "model": "Qwen3-30B-A3B attention",
+ "pruned": {
+  "kernel_src/mega_attn.hip": [
+   2082,
+   2036
+  ]
+ },
  "signature": {
   "op": "attn",
   "shape": {
@@ -15,6 +21,6 @@
   },
   "split": "tp2"
  },
- "source": "GEAK mode=mega 37bd2f6b, 2026-12-10 r3, same-time rescore m64",
+ "source": "GEAK mode=mega 37bd2f6b, 2026-12-10 r3, same-time rescore m64 (6L 1.401 not kept: within 3%)",
  "speedup": 1.358
 }

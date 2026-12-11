@@ -1,9 +1,9 @@
 diff --git a/kernel_src/mega_moe.hip b/kernel_src/mega_moe.hip
 new file mode 100644
-index 0000000..d6bdac3
+index 0000000..daa739f
 --- /dev/null
 +++ b/kernel_src/mega_moe.hip
-@@ -0,0 +1,2434 @@
+@@ -0,0 +1,1971 @@
 +// mono lane: ONE persistent kernel per rank for the EP8 fp8 block-scale MoE layer (gfx942).
 +//   front: topk+renorm, 1x128 fnuz fp8 quant, P2P push of each token row to its dest ranks'
 +//          static [parity][src][token] receive slots + meta (ids, weights) to every rank, per-token flags
@@ -139,9 +139,6 @@ index 0000000..d6bdac3
 +#define XH 0      // 1: G1 x k-block LDS store hoisted: after stage kb's barrier, store x(kb+1) (2-ahead x ring) into the other stg buffer,
 +                  //    so the barrier no longer waits on a just-issued ds_write (needs XX2=0, XCP=0, KS=0, WD1H=0)
 +#endif
-+#if XH && (XX2 || XCP || KS || WD1H)
-+#error "XH needs XX2=0 XCP=0 KS=0 WD1H=0"
-+#endif
 +#ifndef G1NOBAR
 +#define G1NOBAR 0   // timing only: no LDS barrier in G1 stages kb >= 2 (races)
 +#endif
@@ -190,10 +187,8 @@ index 0000000..d6bdac3
 +#ifndef W2CV
 +#define W2CV 1    // 1: w2 fp8 -> bf16 via v_cvt_pk_f32_fp8 + v_perm (2 VALU per 2 values, true values; act stored unscaled)
 +#endif
-+#if W2CV
 +#undef W2ENC
 +#define W2ENC 0
-+#endif
 +#ifndef W2ENC
 +#define W2ENC 1   // 1: w2 bytes stored re-encoded (region.py lay 2) -> fp8->bf16 remap in 2.5 VALU per dword
 +#endif
@@ -217,9 +212,7 @@ index 0000000..d6bdac3
 +#ifndef G1SC
 +#define G1SC 1     // 1: G1 x block scales of all rows of the pass loaded once (coalesced 128 B per row) into LDS
 +#endif
-+#if G1SC
 +__shared__ float sxs[WRC * 33];
-+#endif
 +__shared__ float sw1[24 * 32];
 +__shared__ float sw2[32 * 12];
 +#ifndef THR1
@@ -234,9 +227,7 @@ index 0000000..d6bdac3
 +#ifndef G2RT
 +#define G2RT 1    // 1: G2 per-k-block rescale ratio sw2[kb-1]/sw2[kb] precomputed in LDS (no in-loop division)
 +#endif
-+#if G2RT
 +__shared__ float sw2r[32 * 12];
-+#endif
 +__shared__ unsigned long long s_dst[WRC];
 +__shared__ unsigned long long s_cfl[8];     // FLG: peer cflag bases (flag loop reads codes from LDS)   // EPIC: per-row push destination (comb slot of the owner, slice 0)
 +
@@ -287,9 +278,6 @@ index 0000000..d6bdac3
 +#endif
 +#ifndef XCH
 +#define XCH 0      // timing only: G1 reads x from the cached A1 buffer (garbage values)
-+#endif
-+#if G2RT && ROTK
-+#error "G2RT assumes ROTK == 0"
 +#endif
 +__device__ __forceinline__ int rot1_of(int e, int s) { return ROTK ? ((2 * s + (e & 1)) & 31) : 0; }
 +__device__ __forceinline__ int rot2_of(int e, int s) { return ROTK ? 2 * ((s + 6 * (e & 1)) % 12) : 0; }
@@ -344,17 +332,7 @@ index 0000000..d6bdac3
 +#endif
 +#define JRCNT_(x) #x
 +#define JRSTR(x) JRCNT_(x)
-+#if WNB2 == 4
-+#define JRCNT 12
-+#elif WNB2 == 6
-+#define JRCNT 20
-+#elif WNB2 == 8
-+#define JRCNT 28
-+#elif WNB2 == 3
-+#define JRCNT 8
-+#elif WNB2 == 2
 +#define JRCNT 4
-+#endif
 +#ifndef JA
 +#define JA 1      // 1: join acquire = buffer_inv sc0 only (no trailing vmcnt(0) drain)
 +#endif
@@ -392,18 +370,11 @@ index 0000000..d6bdac3
 +#ifndef KSN2
 +#define KSN2 0
 +#endif
-+#if KS && WD1H
-+#error "KS assumes WD1H == 0"
-+#endif
 +#define KSP_BYTES (24 * 256 * 16)   // per (e, s) partial: [t 3][g 8][tid 256] float4 (in the unused A1 buffer)
 +#define KSF_OFF 3072               // per (e, s) helper-done epoch flags in a.sync
 +__device__ __forceinline__ void ws_g1(const Args& a, const int e, const int s, const int R, const unsigned par, const unsigned tgt, const int (&pcl)[4], wu4 (&wb)[WNBM][6], wu4 (&wc)[WNB2][4],
 +                                      const int kend = NKB1, const int kst = 0, const int ksm = 0) {
-+#if KS
-+#define KEND kend
-+#else
 +#define KEND NKB1
-+#endif
 +  constexpr int D1 = WNB1 - 1, D2 = WNB2 - 1, WAUX = 2;
 +  const int tid = threadIdx.x, lane = tid & 63, w = tid >> 6, j = lane & 15, q = lane >> 4;
 +  const rsrc_t rw1 = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
@@ -434,7 +405,6 @@ index 0000000..d6bdac3
 +        for (int i = 0; i < 6; ++i) wb[d][i] = wld4<WAUX>(rw1, vw1, k1p(d, r1) * W1_KB * 16 + i * 1024);
 +    }
 +    const bool xok = xr < nrow;
-+#if DIRECTX
 +    const bool gat = (DIRECTX == 2 && a.M >= GATM) || XCH;   // rows were gathered into the cacheable A1 by the expert's 16 CTAs
 +    rsrc_t rx, rxs;
 +    int vx, vxs;
@@ -449,10 +419,6 @@ index 0000000..d6bdac3
 +    rxs = mkrsn(a.recv_s[a.rank] + (size_t)par * 8 * MAXT * 32, 8 * MAXT * 128);
 +    vx = xok ? slot * H + xh * 64 : 8 * MAXT * H; vxs = xok ? slot * 128 : 8 * MAXT * 128;
 +    }
-+#else
-+    const rsrc_t rx = mkrsn(xg, R * H), rxs = mkrsn(xgs, R * 128);
-+    const int vx = xok ? (pb + xr) * H + xh * 64 : R * H, vxs = xok ? (pb + xr) * 128 : R * 128;
-+#endif
 +    // x k-block chunk i of this thread: global voffset vxi[i] (+ kb*128), LDS offset xlo[i]
 +    int vxi[4], xlo[4], vsi[4], vai[4];
 +#pragma unroll
@@ -464,7 +430,6 @@ index 0000000..d6bdac3
 +        const int ri = 32 * i + (tid >> 3);
 +        xlo[i] = ri * XROW + 16 * c;
 +        vai[i] = ri < nrow ? (pb + ri) * H + 16 * c : R * H;
-+#if DIRECTX
 +        if (gat) { vxi[i] = ri < nrow ? (pb + ri) * H + 16 * c : R * H; vsi[i] = ri < nrow ? (pb + ri) * 128 + 16 * c : R * 128; }
 +        else {
 +          const int cd = ri < nrow ? ((PCL && pb == 0) ? pcl[i] : a.list[e * MAXROWS + pb + ri]) : 0;
@@ -472,10 +437,6 @@ index 0000000..d6bdac3
 +          vxi[i] = ri < nrow ? sl * H + 16 * c : 8 * MAXT * H;
 +          vsi[i] = ri < nrow ? sl * 128 + 16 * c : 8 * MAXT * 128;
 +        }
-+#else
-+        vxi[i] = ri < nrow ? (pb + ri) * H + 16 * c : R * H;
-+        vsi[i] = ri < nrow ? (pb + ri) * 128 + 16 * c : R * 128;
-+#endif
 +      }
 +    }
 +    wu4 scv[4];
@@ -518,9 +479,6 @@ index 0000000..d6bdac3
 +    int vxq[4];
 +#pragma unroll
 +    for (int i = 0; i < 4; ++i) vxq[i] = xcp ? vai[i] : vxi[i];
-+#if THR1 > 0
-+    const bool thr = ng <= THRNG + (a.M >= 128 ? 2 : (a.M >= 64 ? 1 : 0)) - 1;
-+#endif
 +    auto g1pass = [&](auto ngc) __attribute__((always_inline)) {
 +      constexpr int NG = decltype(ngc)::value;
 +      constexpr int WD = (WD1H > 0 && NG >= NGD) ? WD1H : WNB1;   // ring depth of this pass
@@ -553,7 +511,6 @@ index 0000000..d6bdac3
 +          for (int i = 0; i < 6; ++i) wb[d][i] = wld4<WAUX>(rw1, vw1, k1p(d, r1) * W1_KB * 16 + i * 1024);
 +        }
 +      }
-+#if G1SC
 +      {   // scales of rows 32i + tid/8, k-blocks 4c..4c+3 (read in st1 after its barrier)
 +        const int c = tid & 7;
 +#pragma unroll
@@ -562,7 +519,6 @@ index 0000000..d6bdac3
 +          d[0] = __uint_as_float(scv[i].x); d[1] = __uint_as_float(scv[i].y); d[2] = __uint_as_float(scv[i].z); d[3] = __uint_as_float(scv[i].w);
 +        }
 +      }
-+#endif
 +      if constexpr (NB5) {   // slots 0, 1 <- x(0), x(1); registers <- x(2), x(3); counters 0; one barrier
 +        if (tid < 8) nbc[tid] = 0;
 +#pragma unroll
@@ -582,9 +538,6 @@ index 0000000..d6bdac3
 +        uint8_t* sb = NB5 ? &stg[0][0] + (kb % 5) * NBS : (SS ? stg[(kb / SK) & 1] + (kb % SK) * SRS : stg[kb & 1]);
 +        const int kbp = k1p(kb, r1);
 +        if (SB1 && NG >= SB1MIN) __builtin_amdgcn_sched_barrier(0);   // keep this stage's x LDS stores (vmcnt wait on x(kb)) out of the previous stage's MFMA block
-+#if THR1 > 0
-+        if (thr) __builtin_amdgcn_s_sleep(THR1);   // light expert: fewer w1 bytes in flight (HBM share to the heavy experts)
-+#endif
 +        if constexpr (XCP && PH == 1) {   // every thread passed its x(0) wait (issued after its copy stores) before the stage-0 barrier
 +          if (xcp) {
 +            if (tid == 0) __hip_atomic_fetch_add(xcc, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -597,26 +550,6 @@ index 0000000..d6bdac3
 +            asm volatile("buffer_inv sc0" ::: "memory");
 +          }
 +        }
-+#if XH
-+        auto xhst = [&](const int kb, const int b) __attribute__((always_inline)) {   // x(kb+1) -> stg[(kb+1)&1], refill with x(kb+3)
-+          const int ob = b ^ 1;
-+          if constexpr (PH != 10) {   // PH 10 = last stage (kb = KEND-1): nothing left to stage
-+#pragma unroll
-+            for (int i = 0; i < NLI; ++i) *reinterpret_cast<wu4*>(stg[(kb + 1) & 1] + xlo[i]) = xb[ob][i];
-+          }
-+          const int kx = kb + 3 < KEND ? kb + 3 : KEND - 1;
-+#pragma unroll
-+          for (int i = 0; i < NLI; ++i) xb[ob][i] = wld4(rx, vxi[i], k1p(kx, r1) * 128);
-+        };
-+        lds_sync();   // stg[kb&1] holds x(kb) of all waves; every wave finished reading stg[(kb+1)&1] (stage kb-1)
-+        {
-+          const int ob = b ^ 1;
-+          if (XH == 1) xhst(kb, b);
-+          const int kn = kb + 1 < KEND ? kb + 1 : KEND - 1;
-+#pragma unroll
-+          for (int i = 0; i < 6; ++i) wb[ob][i] = wld4<WAUX>(rw1, vw1, (G1HIT ? (kn & 3) : k1p(kn, r1)) * W1_KB * 16 + i * 1024);
-+        }
-+#else
 +        if constexpr (NB5) {
 +          // RAW: every wave wrote x(kb) (at its stage kb-2); WAR: slot (kb+2)%5 was last read at stage kb-3, and every wave has
 +          // started stage kb-2 (it wrote x(kb) there after its own stage kb-2 wait) -> no barrier
@@ -691,7 +624,6 @@ index 0000000..d6bdac3
 +        }
 +        if (!G1NOBAR || PH < 2) lds_sync();
 +        }
-+#endif
 +        const float sw0 = sw1[rb0 * 32 + kbp], swu = sw1[rb1 * 32 + kbp], sw2v = sw1[rb2 * 32 + kbp];
 +        long wa[3][4];
 +#pragma unroll
@@ -711,17 +643,10 @@ index 0000000..d6bdac3
 +            const uint8_t* bp = sb + ((g0 + gi) * 16 + j) * XROW + q * 32;
 +            const wu4 b0 = *reinterpret_cast<const wu4*>(bp);
 +            const wu4 b1 = *reinterpret_cast<const wu4*>(bp + 16);
-+#if G1SC
 +            scx[gi] = sxs[((g0 + gi) * 16 + j) * 33 + kbp];
-+#else
-+            scx[gi] = stsc[kb & 1][(g0 + gi) * 16 + j];
-+#endif
 +            bb[gi][0] = as_long(b0.x, b0.y); bb[gi][1] = as_long(b0.z, b0.w);
 +            bb[gi][2] = as_long(b1.x, b1.y); bb[gi][3] = as_long(b1.z, b1.w);
 +          }
-+#if XH
-+          if (XH == 2 && g0 == 0) xhst(kb, b);   // after this stage's first B reads, before its MFMAs
-+#endif
 +          wf4 tmp[3][GC];
 +#pragma unroll
 +          for (int gi = 0; gi < GC; ++gi)
@@ -756,23 +681,8 @@ index 0000000..d6bdac3
 +        }
 +      };
 +      static_assert(WNB1 == 2, "peeled stages assume WNB1 == 2");
-+#if XH
-+      {   // x(0) -> stg[0] now; slot 0 refilled with x(2) (slot 1 holds x(1))
-+#pragma unroll
-+        for (int i = 0; i < NLI; ++i) *reinterpret_cast<wu4*>(stg[0] + xlo[i]) = xb[0][i];
-+#pragma unroll
-+        for (int i = 0; i < NLI; ++i) xb[0][i] = wld4(rx, vxi[i], k1p(2, r1) * 128);
-+      }
-+#endif
 +      if constexpr (WD == 2) {
 +        st1(0, 0, IC<0>{}); st1(1, 1, IC<1>{}); st1(2, 0, IC<2>{}); st1(3, 1, IC<3>{});
-+#if XH
-+        for (int kb0 = 4; kb0 < KEND - 2; kb0 += 2) {
-+#pragma unroll
-+          for (int b = 0; b < 2; ++b) st1(kb0 + b, b, IC<9>{});
-+        }
-+        st1(KEND - 2, 0, IC<9>{}); st1(KEND - 1, 1, IC<10>{});
-+#else
 +        if constexpr (SK == 4) {
 +          for (int kb0 = 4; kb0 < KEND; kb0 += 4) {
 +#pragma unroll
@@ -783,7 +693,6 @@ index 0000000..d6bdac3
 +#pragma unroll
 +          for (int b = 0; b < 2; ++b) st1(kb0 + b, b, IC<9>{});
 +        }
-+#endif
 +        if constexpr (NB5) lds_sync();   // the epilogue reuses stg[0]; waves may still be reading the last slots
 +      } else {   // WD == 3: peel 5 stages, then 9 x 3
 +        st1(0, 0, IC<0>{}); st1(1, 1, IC<1>{}); st1(2, 2, IC<2>{}); st1(3, 0, IC<3>{}); st1(4, 1, IC<9>{});
@@ -791,38 +700,12 @@ index 0000000..d6bdac3
 +          st1(kb0, 2, IC<9>{}); st1(kb0 + 1, 0, IC<9>{}); st1(kb0 + 2, 1, IC<9>{});
 +        }
 +      }
-+#if KS
-+      if (ksm) {
-+        const rsrc_t rpp = mkrsn(a.A1 + (size_t)(e * 16 + s) * KSP_BYTES, KSP_BYTES);
-+        unsigned* kf = a.sync + KSF_OFF + e * 16 + s;
-+        if (ksm == 2) {   // helper: fp32 partial sums of k-blocks [kst, 32) -> L2, then the (e, s) flag
-+#pragma unroll
-+          for (int t = 0; t < 3; ++t)
-+#pragma unroll
-+            for (int g = 0; g < NG; ++g)
-+              __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(v4u, acc[t][g]), rpp, ((t * 8 + g) * 256 + tid) * 16, 0, 0);
-+          xcd_release();
-+          __syncthreads();
-+          if (tid == 0) __hip_atomic_store(kf, tgt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-+          return;
-+        }
-+        if (tid == 0) { while (ld_agent(kf) < tgt) __builtin_amdgcn_s_sleep(1); }
-+        __syncthreads();
-+        asm volatile("buffer_inv sc0" ::: "memory");
-+#pragma unroll
-+        for (int t = 0; t < 3; ++t)
-+#pragma unroll
-+          for (int g = 0; g < NG; ++g)
-+            acc[t][g] += __builtin_bit_cast(wf4, wld4(rpp, ((t * 8 + g) * 256 + tid) * 16, 0));
-+      }
-+#endif
 +      if (!JR && pb + WRC >= R) {
 +#pragma unroll
 +        for (int d = 0; d < D2; ++d)
 +#pragma unroll
 +          for (int t = 0; t < 4; ++t) wc[d][t] = wld4<WAUX>(rw2, vw2, k2p(d, r2) * W2_KS * 16 + t * 1024);
 +      }
-+#if G2F8
 +      {   // act = silu(gate)*up -> fp8 with one scale per (row, this CTA's 96 features): wave amax -> LDS -> CTA amax
 +        float* wam = reinterpret_cast<float*>(&stg[0][0]);   // [4][WRC]; stg[0] was last read in stage KEND-2 (every wave is past stage KEND-1's barrier)
 +#pragma unroll
@@ -859,7 +742,6 @@ index 0000000..d6bdac3
 +        }
 +      }
 +      if (false)
-+#endif
 +#pragma unroll
 +      for (int g = 0; g < NG; ++g) {
 +        if (g < ng) {
@@ -909,9 +791,6 @@ index 0000000..d6bdac3
 +// part 2: GEMM2 for all rows of expert e; weighted bf16 push into the owner's comb[par][t][k] slot
 +#ifndef AX2
 +#define AX2 0     // 1 (WNB2 == 2): G2 act register ring 2 k-steps ahead (w2 stays 1 ahead), same registers
-+#endif
-+#if AX2 && WNB2 != 2
-+#error "AX2 needs WNB2 == 2"
 +#endif
 +#ifndef G2D
 +#define G2D 0     // 1: G2 passes with NG <= G2DMAX load their act operands per wave straight from L2 into registers (no LDS, no k-step barrier)
@@ -1007,7 +886,6 @@ index 0000000..d6bdac3
 +    for (int t = 0; t < 4; ++t)
 +#pragma unroll
 +      for (int g = 0; g < 8; ++g) acc[t][g] = wf4{0.f, 0.f, 0.f, 0.f};
-+#if G2F8
 +    if (tid < WRC) {   // act scale ratio table of the pass (visible after the first k-step barrier)
 +      const rsrc_t rsa = mkrsn(a.acts + (size_t)e * MAXROWS * 16, R * 64);
 +      const int vs = tid < nrow ? (pb + tid) * 64 : R * 64;
@@ -1024,7 +902,6 @@ index 0000000..d6bdac3
 +      for (int i = 1; i < 16; ++i) d[i] = ok ? sv[i - 1] * __builtin_amdgcn_rcpf(sv[i]) : 1.f;
 +      d[16] = ok ? sv[15] : 0.f;
 +    }
-+#endif
 +    auto st2 = [&](const int ks, const int b, auto phc) __attribute__((always_inline)) {
 +      constexpr int PH = decltype(phc)::value;   // G2F8: ks mod 6 (chunk phase 2PH, 2PH+1 of the 12-chunk act/w2 block pattern)
 +      const int wix = (G2F8 && WNB2 == 3) ? PH % 3 : b;   // G2F8 + WNB2 3: w2 ring slot (2 k-steps ahead); act stays 1 ahead in slots b, b^1
@@ -1080,7 +957,6 @@ index 0000000..d6bdac3
 +      }
 +      if (!G2NOBAR && !DIR) lds_sync();
 +      }
-+#if G2F8
 +      {
 +        wu4 bq[8];
 +#pragma unroll
@@ -1135,14 +1011,9 @@ index 0000000..d6bdac3
 +        half(IC<1>{});
 +        return;
 +      }
-+#endif
 +      const float sc = sw2[nblk * 12 + (k2p(ks, r2) >> 1)];
 +      if (G2_FAST && ks > 0 && (ks & 1) == 0) {  // k-block switch: acc holds sum/sc_prev -> rescale to sum/sc
-+#if G2RT
 +        const float r = sw2r[nblk * 12 + (k2p(ks, r2) >> 1)];
-+#else
-+        const float r = sw2[nblk * 12 + (k2p(ks - 1, r2) >> 1)] / sc;
-+#endif
 +#pragma unroll
 +        for (int g = 0; g < 8; ++g)
 +          if (g < ngx)
@@ -1221,27 +1092,10 @@ index 0000000..d6bdac3
 +        }
 +      }
 +    };
-+#if G2F8
 +    for (int ks0 = 0; ks0 < NKS2; ks0 += 6) {   // 6 k-steps = 12 chunks = one act-block (3) x w2-block (4) period
 +      st2(ks0, 0, IC<0>{}); st2(ks0 + 1, 1, IC<1>{}); st2(ks0 + 2, 0, IC<2>{});
 +      st2(ks0 + 3, 1, IC<3>{}); st2(ks0 + 4, 0, IC<4>{}); st2(ks0 + 5, 1, IC<5>{});
 +    }
-+#elif G2U > 0
-+    static_assert(NKS2 % (WNB2 * G2U) == 0, "G2U must divide the k-step count");
-+    for (int ks0 = 0; ks0 < NKS2; ks0 += WNB2 * G2U) {
-+#pragma unroll
-+      for (int u = 0; u < G2U; ++u)
-+#pragma unroll
-+        for (int b = 0; b < WNB2; ++b) st2(ks0 + WNB2 * u + b, b, IC<0>{});
-+    }
-+#else
-+#pragma unroll
-+    for (int b = 0; b < WNB2; ++b) st2(b, b, IC<0>{});
-+    for (int ks0 = WNB2; ks0 < NKS2; ks0 += WNB2) {
-+#pragma unroll
-+      for (int b = 0; b < WNB2; ++b) st2(ks0 + b, b, IC<0>{});
-+    }
-+#endif
 +#ifdef TSX
 +    if (a.ts && tid == 0) a.ts[blockIdx.x * TSW + 7] = __builtin_amdgcn_s_memrealtime();
 +#endif
@@ -1291,9 +1145,6 @@ index 0000000..d6bdac3
 +            }
 +          }
 +          lds_sync();
-+#if TSW > 8
-+          if (gh == 0 && a.ts && tid == 0) a.ts[blockIdx.x * TSW + 8] = __builtin_amdgcn_s_memrealtime();
-+#endif
 +          const int nr = min(64, nrow - gh * 16);
 +#ifndef ROTP
 +#define ROTP 1
@@ -1302,10 +1153,6 @@ index 0000000..d6bdac3
 +#ifndef CQ8
 +#define CQ8 1   // combine payload: int8 + one fp32 scale per CQG features (slot (t,k): 4096 B data, then fp32 scales at +4096)
 +#endif
-+#if CQ8 && (!EPIC || !EPI_LDS)
-+#error "CQ8 needs EPIC=1 and EPI_LDS=1"
-+#endif
-+#if CQ8 && EPIC
 +          for (int i = tid; i < nr * 16; i += NTH) {
 +            int r = (i >> 4) + rot; r = r >= nr ? r - nr : r;
 +            const int c = i & 15;   // features 16c .. 16c+15 of this CTA's 256-slice; group of 32 = lanes c, c^1
@@ -1339,31 +1186,6 @@ index 0000000..d6bdac3
 +            else if ((c & 1) == 0) *(__attribute__((address_space(1))) float*)(unsigned long long)(sb8 + 4096 + 4 * ((s256 >> 5) + (c >> 1))) = am * (1.f / 127.f);
 +#endif
 +          }
-+#else
-+          for (int i = tid; i < nr * 32; i += NTH) {
-+            int r = (i >> 5) + rot; r = r >= nr ? r - nr : r;
-+            const int c = i & 31;
-+#if EPIC
-+            bf16_t* dst = (bf16_t*)s_dst[gh * 16 + r] + c * 8;
-+#else
-+            const int code = a.list[e * MAXROWS + pb + gh * 16 + r];
-+            const int sr = code >> 16, t_ = (code >> 3) & 255, k_ = code & 7;
-+            bf16_t* dst = a.comb[(a.dbg & 1) ? a.rank : sr] + (((size_t)par * MAXT + t_) * 8 + k_) * H + s256 + c * 8;
-+#endif
-+            const uint4 pv = *reinterpret_cast<const uint4*>(ob + r * OROW + c * 16);
-+#if EPIC
-+#ifdef __HIP_DEVICE_COMPILE__
-+#ifndef PNT
-+#define PNT 0   // dev: 1 = remote push stores nontemporal
-+#endif
-+            if (PNT) __builtin_nontemporal_store(v4u{pv.x, pv.y, pv.z, pv.w}, (__attribute__((address_space(1))) v4u*)(unsigned long long)dst);
-+            else *(__attribute__((address_space(1))) v4u*)(unsigned long long)dst = v4u{pv.x, pv.y, pv.z, pv.w};   // global, not flat: no lgkmcnt coupling
-+#endif
-+#else
-+            *reinterpret_cast<uint4*>(dst) = pv;
-+#endif
-+          }
-+#endif
 +          lds_sync();
 +        }
 +      }
@@ -1432,9 +1254,6 @@ index 0000000..d6bdac3
 +#define HB_LW 6144
 +#define HB_ACT 8192
 +#define HB_SIZE (HB_ACT + 3 * WRC * INTER * 2)
-+#if XP && (KS || HELP || DIRECTX != 1 || PCL)
-+#error "XP needs KS=0 HELP=0 DIRECTX=1 PCL=0 (and HWK=0)"
-+#endif
 +__global__ void __launch_bounds__(NTH, 1) mega_moe_kernel(Args a) {
 +  __shared__ int s_hc[16], s_hs[2], s_hT[2];
 +  __shared__ int s_i[64];
@@ -1462,10 +1281,8 @@ index 0000000..d6bdac3
 +  // ============================ front: token b ============================
 +  if (b < M) {
 +    // top-8 by parallel rank counting (no serial shuffle chain); ties broken by lower index
-+#if XFIRST
 +    const uint4* xp = (const uint4*)(a.x + (size_t)b * H + 16 * tid);
 +    uint4 r0 = EARLYLD ? ex0 : xp[0], r1 = EARLYLD ? ex1 : xp[1];
-+#endif
 +#ifndef FPP
 +#define FPP 0   // front: meta/dflag peer pointers loaded up front (a per-lane pointer load after the x pushes waited vmcnt(0) = one extra XGMI round trip)
 +#endif
@@ -1491,10 +1308,6 @@ index 0000000..d6bdac3
 +      s_i[8] = mask;
 +    }
 +    // quant: thread handles cols 16*tid .. +16
-+#if !XFIRST
-+    const uint4* xp = (const uint4*)(a.x + (size_t)b * H + 16 * tid);
-+    uint4 r0 = xp[0], r1 = xp[1];
-+#endif
 +    float f[16];
 +    unsigned w[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
 +#pragma unroll
@@ -1731,53 +1544,7 @@ index 0000000..d6bdac3
 +    TS(14);
 +#endif
 +    const int P = 8 * M;
-+#if XP
-+    // all leaders see the same metadata -> the same 16 counts -> the same pairing
-+    if (!PML) {
-+#pragma unroll
-+      for (int u = 0; u < 4; u++) {
-+        mv[u][0] = mv[u][1] = make_int4(-1, -1, -1, -1); mv[u][2] = mv[u][3] = make_int4(0, 0, 0, 0);
-+        const int p = tid * 4 + u;
-+        if (p < P) {
-+          const int s = p / M, t = p - s * M;
-+          const int4* m4 = (const int4*)(mt + (s * MAXT + t) * 16);
-+          mv[u][0] = m4[0]; mv[u][1] = m4[1]; mv[u][2] = m4[2]; mv[u][3] = m4[3];
-+        }
-+      }
-+    }
-+#pragma unroll
-+    for (int u = 0; u < 4; u++) {
-+      if (tid * 4 + u < P) {
-+        const int idv[8] = {mv[u][0].x, mv[u][0].y, mv[u][0].z, mv[u][0].w, mv[u][1].x, mv[u][1].y, mv[u][1].z, mv[u][1].w};
-+#pragma unroll
-+        for (int k = 0; k < 8; k++) { const int l = idv[k] - rank * NLOC; if (l >= 0 && l < NLOC) atomicAdd(&s_hc[l], 1); }
-+      }
-+    }
-+    __syncthreads();
-+    if (tid == 0) {
-+      int pm[NLOC], cs[NLOC];
-+#pragma unroll
-+      for (int i = 0; i < NLOC; ++i) { pm[i] = i; cs[i] = s_hc[i] + (XPC ? XPW * ((s_hc[i] + 15) >> 4) : 0); }
-+      for (int it = 0; it < XP; ++it) {
-+        int L[8], xh = 0, xl = 0;
-+        for (int q = 0; q < 8; ++q) { L[q] = cs[pm[2 * q]] + cs[pm[2 * q + 1]]; if (L[q] > L[xh]) xh = q; if (L[q] < L[xl]) xl = q; }
-+        int bv = L[xh] - XPT + 1, ba = -1, bb = -1;
-+        for (int u = 0; u < 4; ++u) {
-+          const int ia = 2 * xh + (u >> 1), ib = 2 * xl + (u & 1);
-+          const int nh = L[xh] - cs[pm[ia]] + cs[pm[ib]], nl = L[xl] - cs[pm[ib]] + cs[pm[ia]];
-+          const int mm = nh > nl ? nh : nl;
-+          if (mm < bv) { bv = mm; ba = ia; bb = ib; }
-+        }
-+        if (ba < 0) break;
-+        const int tq = pm[ba]; pm[ba] = pm[bb]; pm[bb] = tq;
-+      }
-+      s_i[16] = pm[e0]; s_i[17] = pm[e1];
-+    }
-+    __syncthreads();
-+    const int le0 = s_i[16], le1 = s_i[17];
-+#else
 +    const int le0 = e0, le1 = e1;
-+#endif
 +    const int ge0 = rank * NLOC + le0, ge1 = rank * NLOC + le1;
 +    int k0[4], k1[4], c0 = 0, c1 = 0;
 +    float wv0[4], wv1[4];
@@ -1800,39 +1567,6 @@ index 0000000..d6bdac3
 +      }
 +      c0 += k0[u] >= 0; c1 += k1[u] >= 0;
 +    }
-+#if HELP
-+    // helper sets: the 3 heaviest local experts (ties: lower index) give rows [T, R) to a 16-CTA helper set made of
-+    // idle CTAs (j >= 32, all XCDs); every leader derives the same choice from the same metadata
-+    if (M >= HMIN) {
-+      __syncthreads();
-+      if (tid == 0) {
-+        int c[NLOC], ord[4];
-+        for (int i = 0; i < NLOC; ++i) c[i] = s_hc[i];
-+        unsigned used = 0;
-+        for (int r = 0; r < 4; ++r) {
-+          int bi = -1, bv = -1;
-+          for (int i = 0; i < NLOC; ++i) if (!((used >> i) & 1u) && c[i] > bv) { bv = c[i]; bi = i; }
-+          ord[r] = bi; used |= 1u << bi;
-+        }
-+        const int c3 = c[ord[3]];
-+        s_hs[0] = s_hs[1] = -1; s_hT[0] = s_hT[1] = 0x7fffffff;
-+        for (int h = 0; h < 3; ++h) {
-+          const int e = ord[h], R = c[e];
-+          int T = max(c3, (R + 1) / 2);
-+          if (HTM == 1) T = (T + 15) & ~15;
-+          if (HTM == 2) T = max(T, R - HMAXR);
-+          T = min(T, R); T = max(T, R - WRC);
-+          if (e == e0) { s_hs[0] = h; s_hT[0] = T; }
-+          if (e == e1) { s_hs[1] = h; s_hT[1] = T; }
-+          if (e == e0 || e == e1) {   // set info: expert, helper rows
-+            int* hi = (int*)(a.hbuf + HB_INFO + h * 64);
-+            hi[0] = e; hi[1] = R - T;
-+          }
-+        }
-+      }
-+      __syncthreads();
-+    }
-+#endif
 +    // block exclusive scan of c0 and c1 (packed)
 +    int* sc = (int*)lds;
 +    int v = c0 | (c1 << 16);
@@ -1866,37 +1600,22 @@ index 0000000..d6bdac3
 +#pragma unroll
 +    for (int u = 0; u < 4; u++) {
 +      const int p = tid * 4 + u, s = p / M, t = p - s * M;
-+#if HELP
-+      if (M >= HMIN) {   // rows at list index >= T of a helped expert also go to its helper set's heap list
-+        if (k0[u] >= 0 && o0 >= s_hT[0]) { const int h = s_hs[0], i = o0 - s_hT[0];
-+          ((int*)(a.hbuf + HB_LIST + h * 512))[i] = (s << 16) | (t << 3) | k0[u]; ((float*)(a.hbuf + HB_LW + h * 512))[i] = wv0[u]; }
-+        if (k1[u] >= 0 && o1 >= s_hT[1]) { const int h = s_hs[1], i = o1 - s_hT[1];
-+          ((int*)(a.hbuf + HB_LIST + h * 512))[i] = (s << 16) | (t << 3) | k1[u]; ((float*)(a.hbuf + HB_LW + h * 512))[i] = wv1[u]; }
-+      }
-+#endif
 +      if (k0[u] >= 0) { a.list[le0 * MAXROWS + o0] = (s << 16) | (t << 3) | k0[u]; a.lw[le0 * MAXROWS + o0] = wv0[u]; o0++; }
 +      if (k1[u] >= 0) { a.list[le1 * MAXROWS + o1] = (s << 16) | (t << 3) | k1[u]; a.lw[le1 * MAXROWS + o1] = wv1[u]; o1++; }
 +    }
 +    if (tid == NTH - 1) {
 +      int n0_ = incl & 0xffff, n1_ = incl >> 16;
-+#if HELP
-+      if (M >= HMIN) { n0_ = min(n0_, s_hT[0]); n1_ = min(n1_, s_hT[1]); }
-+#endif
 +      if (XP) { a.cnt[32 + 4 * x] = le0; a.cnt[33 + 4 * x] = le1; a.cnt[34 + 4 * x] = n0_; a.cnt[35 + 4 * x] = n1_; }
 +      else { a.cnt[e0] = n0_; a.cnt[e1] = n1_; }
 +    }
 +    xcd_release();
 +    __syncthreads();
 +    if (tid == 0) __hip_atomic_store(xflag, tgt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-+#if HELP
-+    if (M >= HMIN && tid < 2 && s_hs[tid] >= 0) st_sys((int*)(a.hbuf + HB_FLAG + s_hs[tid] * 64), (int)tgt);   // after xcd_release: list+info are in memory
-+#endif
 +  }
 +
 +#ifndef TSX
 +  TS(2);
 +#endif
-+#if W1E
 +  wu4 wb[WNBM][6];
 +  if (j < 32) {   // first G1 k-block(s) of this CTA's w1 stream issued before the list wait (NPF-warmed lines)
 +    const int e = 2 * x + (j >> 4), s = j & 15;
@@ -1907,7 +1626,6 @@ index 0000000..d6bdac3
 +#pragma unroll
 +      for (int i = 0; i < 6; ++i) wb[d][i] = wld4<2>(rw1, vw1, k1p(d, rot1_of(e, s)) * W1_KB * 16 + i * 1024);
 +  }
-+#endif
 +#ifndef SCE
 +#define SCE 1   // 1: GEMM CTAs load their expert's w1/w2 block scales into LDS before the list wait (off the critical path)
 +#endif
@@ -1916,9 +1634,7 @@ index 0000000..d6bdac3
 +    for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
 +    for (int i = tid; i < 32 * 12; i += NTH) {
 +      sw2[i] = a.w2s[e * 32 * 12 + i];
-+#if G2RT
 +      sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
-+#endif
 +    }
 +  }
 +#ifndef W1G
@@ -1956,11 +1672,7 @@ index 0000000..d6bdac3
 +#pragma unroll
 +    for (int i = 0; i < 4; ++i) pcl[i] = a.list[e * MAXROWS + 32 * i + (tid >> 3)];
 +  }
-+#if XP
-+  const int pe0 = a.cnt[32 + 4 * x], pe1 = a.cnt[33 + 4 * x], n0 = a.cnt[34 + 4 * x], n1 = a.cnt[35 + 4 * x];
-+#else
 +  const int pe0 = e0, pe1 = e1, n0 = a.cnt[e0], n1 = a.cnt[e1];
-+#endif
 +  if (DIRECTX) {
 +    if (tid == 0) __hip_atomic_fetch_add(xbar, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);  // keep the epoch count
 +    if (DIRECTX == 2 && j < 32) {
@@ -2024,103 +1736,22 @@ index 0000000..d6bdac3
 +  TS(3);
 +  if (TSCLK && b >= M && a.ts && tid == 0) a.ts[b * TSW + 7] = __builtin_amdgcn_s_memtime();   // shader-clock counter (clock = d memtime / d realtime)
 +
-+#if KS
-+  const int kh = n1 > n0 ? 1 : 0, Rh = kh ? n1 : n0, Rl = kh ? n0 : n1;
-+  const bool ksp = M >= KSMIN && Rh <= WRC && ((Rh + 15) >> 4) >= KSNG + (M >= 128 ? KSN2 : 0) && (!KSR || ((Rh + 15) >> 4) >= ((Rl + 15) >> 4) + KSR);
-+  const bool ksh = KS == 1 && ksp && j >= 32 && j < 38;   // this CTA is a K-split helper of expert 2x+kh
-+  const bool ksq = KS == 2 && ksp && j < 32 && (j >> 4) != kh;   // KS=2: the partner expert's CTA s helps slice s after its own G1
-+  if (ksh) {
-+    for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[(2 * x + kh) * 24 * 32 + i];
-+    __syncthreads();
-+  }
-+#else
 +  const bool ksh = false;
-+#endif
 +  if (j < 32 || ksh) {
-+#if XP
-+    const int e = (j >> 4) ? pe1 : pe0, s = j & 15;
-+#else
 +    const int e = 2 * x + (j >> 4), s = j & 15;
-+#endif
 +    const int R = (j >> 4) ? n1 : n0;
-+#if XP
-+    if (e != 2 * x + (j >> 4)) {   // moved to another expert: its scales and first w1 k-block (pre-wait copies are the default expert's)
-+      if (SCE) {
-+        for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
-+        for (int i = tid; i < 32 * 12; i += NTH) {
-+          sw2[i] = a.w2s[e * 32 * 12 + i];
-+#if G2RT
-+          sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
-+#endif
-+        }
-+      }
-+#if W1E
-+      {
-+        const rsrc_t rw1 = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
-+        const int vw1 = ((tid >> 6) * 6 * 64 + (tid & 63)) * 16;
-+#pragma unroll
-+        for (int d = 0; d < WNB1 - 1; ++d)
-+#pragma unroll
-+          for (int i = 0; i < 6; ++i) wb[d][i] = wld4<2>(rw1, vw1, k1p(d, rot1_of(e, s)) * W1_KB * 16 + i * 1024);
-+      }
-+#endif
-+      __syncthreads();
-+    }
-+#endif
 +    if (!SCE) {
 +      for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
 +      for (int i = tid; i < 32 * 12; i += NTH) {
 +      sw2[i] = a.w2s[e * 32 * 12 + i];
-+#if G2RT
 +      sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
-+#endif
 +    }
 +      __syncthreads();
 +    }
-+#if !W1E
-+    wu4 wb[WNBM][6];
-+#endif
 +    wu4 wc[WNB2][4];
-+#if KS
-+    for (int it = 0;; ++it) {
-+      int ee = e, ss = s, RR = R, ke = NKB1, ko = 0, km = 0;
-+      if (ksh) { ee = 2 * x + kh; ss = j - 32 + 6 * it; RR = Rh; ke = KSH; ko = NKB1 - KSH; km = 2; }
-+      else if (ksp && (j >> 4) == kh) { ke = NKB1 - KSH; km = 1; }
-+      else if (ksq && it == 1) {
-+        ee = 2 * x + kh; RR = Rh; ke = KSH; ko = NKB1 - KSH; km = 2;
-+        for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[ee * 24 * 32 + i];   // read after the first stage barrier
-+      }
-+      ws_g1(a, ee, ss, RR, par, tgt, pcl, wb, wc, ke, ko, km);
-+      if (ksq && it == 0) {   // own act complete: arrive at the own G1 join now, then help
-+        xcd_release();
-+        __syncthreads();
-+        if (tid == 0) __hip_atomic_fetch_add(cnt1 + 32 * e, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-+        continue;
-+      }
-+      if (!ksh || j - 32 + 6 * (it + 1) >= 16) break;
-+    }
-+    if (j < 32 && JR && R > 0) {   // G2 prologue weights (issued in ws_g1 when KS == 0)
-+      __builtin_amdgcn_sched_barrier(0);
-+      const rsrc_t rw2 = mkrsn(a.w2 + (size_t)(e * 16 + s) * W2_CTA * 16, 0x7fffffff);
-+      const int vw2 = ((tid >> 6) * 4 * 64 + (tid & 63)) * 16;
-+#pragma unroll
-+      for (int d = 0; d < WNB2 - 1; ++d)
-+#pragma unroll
-+        for (int t = 0; t < 4; ++t) wc[d][t] = wld4<2>(rw2, vw2, k2p(d, rot2_of(e, s)) * W2_KS * 16 + t * 1024);
-+      __builtin_amdgcn_sched_barrier(0);
-+    }
-+#ifdef TSX
-+    if (ksh) TS(2);
-+#endif
-+    if (j < 32) {
-+#else
 +    ws_g1(a, e, s, R, par, tgt, pcl, wb, wc);
-+#endif
 +#ifdef TSX
 +    TS(2);
-+#endif
-+#if KS
-+    if (!ksq) {
 +#endif
 +    if (JR && R > 0) asm volatile("s_waitcnt vmcnt(" JRSTR(JRCNT) ")" ::: "memory");
 +    else xcd_release();
@@ -2129,9 +1760,6 @@ index 0000000..d6bdac3
 +      const unsigned o = __hip_atomic_fetch_add(cnt1 + 32 * e, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 +      s_u[2] = JW > 0 ? (o + 1u > tgt * 16u - (unsigned)JW) : 0u;
 +    }
-+#if KS
-+    }
-+#endif
 +#ifndef NPF2
 +#define NPF2 0
 +#endif
@@ -2153,15 +1781,9 @@ index 0000000..d6bdac3
 +    TS(4);
 +    if (TSCLK && b >= M && a.ts && tid == 0) a.ts[b * TSW + 1] = __builtin_amdgcn_s_memtime();
 +    ws_g2(a, e, s, R, par, wc);
-+#if TSW > 8
-+    TS(9);
-+#endif
 +    // publish: wait for this CTA's pushes, count per expert; the last CTA raises the per-(token,k) flags
 +    xcd_release();
 +    __syncthreads();
-+#if TSW > 8
-+    TS(10);
-+#endif
 +    if (tid == 0)
 +      s_u[1] = (__hip_atomic_fetch_add(cnt2 + 32 * e, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u == tgt * 16u);
 +    __syncthreads();
@@ -2181,13 +1803,7 @@ index 0000000..d6bdac3
 +        const int sr = code >> 16, t = (code >> 3) & 255, k = code & 7;
 +        st_sys(a.cflag[sr] + t * 8 + k, (int)tgt);
 +      }
-+#if TSW > 8
-+      TS(12);
-+#endif
 +    }
-+#if KS
-+    }   // j < 32
-+#endif
 +  }
 +#ifndef HWK
 +#define HWK 0     // >0: the idle CTAs (j >= 32) warm w2 k-steps WNB2-1 .. WNB2-1+HWK of their XCD's 32 streams into L2
@@ -2211,81 +1827,11 @@ index 0000000..d6bdac3
 +        for (int i = 0; i < 4; ++i) pfx ^= __builtin_amdgcn_raw_buffer_load_b32(rp, vw, ks * W2_KS * 16 + i * 1024, 0);
 +      }
 +  }
-+#if HELP
-+  if (M >= HMIN && j >= 32 && j < 38) {
-+    const int g = x * 6 + (j - 32), h = g >> 4, s = g & 15;
-+    if (h < 3) {
-+      if (tid == 0) { while (ld_acq_sys((int*)(a.hbuf + HB_FLAG + h * 64)) < tgt) __builtin_amdgcn_s_sleep(SLEEP_SYS); }
-+      __syncthreads();
-+      asm volatile("buffer_inv sc0 sc1\n\ts_waitcnt vmcnt(0)" ::: "memory");
-+      const int* hi = (const int*)(a.hbuf + HB_INFO + h * 64);
-+      const int e = __builtin_amdgcn_readfirstlane((int)ld_acq_sys((int*)hi)), n = __builtin_amdgcn_readfirstlane((int)ld_acq_sys((int*)hi + 1));
-+      int* hd1 = (int*)(a.hbuf + HB_D1 + h * 256);
-+      int* hd2 = (int*)(a.hbuf + HB_D2 + h * 256);
-+      if (n > 0) {
-+        for (int i = tid; i < 24 * 32; i += NTH) sw1[i] = a.w1s[e * 24 * 32 + i];
-+        for (int i = tid; i < 32 * 12; i += NTH) {
-+      sw2[i] = a.w2s[e * 32 * 12 + i];
-+#if G2RT
-+      sw2r[i] = (i % 12) ? a.w2s[e * 32 * 12 + i - 1] / a.w2s[e * 32 * 12 + i] : 1.0f;
-+#endif
-+    }
-+        __syncthreads();
-+        Args ah = a;
-+        ah.list = (int*)(a.hbuf + HB_LIST + h * 512) - e * MAXROWS;
-+        ah.lw = (float*)(a.hbuf + HB_LW + h * 512) - e * MAXROWS;
-+        ah.act = a.hbuf + HB_ACT + (size_t)h * WRC * INTER * 2 - (size_t)e * MAXROWS * INTER * 2;
-+        wu4 hb1[WNBM][6], hc2[WNB2][4];
-+        int pclh[4] = {0, 0, 0, 0};
-+#if W1E
-+        {
-+          const rsrc_t rw1 = mkrsn(a.w1 + (size_t)(e * 16 + s) * W1_CTA * 16, 0x7fffffff);
-+          const int vw1 = ((tid >> 6) * 6 * 64 + (tid & 63)) * 16;
-+#pragma unroll
-+          for (int d = 0; d < WNB1 - 1; ++d)
-+#pragma unroll
-+            for (int i = 0; i < 6; ++i) hb1[d][i] = wld4<2>(rw1, vw1, k1p(d, rot1_of(e, s)) * W1_KB * 16 + i * 1024);
-+        }
-+#endif
-+        ws_g1(ah, e, s, n, par, tgt, pclh, hb1, hc2);
-+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-+        __syncthreads();
-+        if (tid == 0) st_sys(hd1 + s, (int)tgt);
-+        for (;;) {
-+          const int ok = tid < 16 ? (ld_acq_sys(hd1 + tid) >= tgt) : 1;
-+          if (__syncthreads_and(ok)) break;
-+          __builtin_amdgcn_s_sleep(SLEEP_SYS);
-+        }
-+        asm volatile("buffer_inv sc0 sc1" ::: "memory");
-+        ws_g2(ah, e, s, n, par, hc2);
-+        xcd_release();
-+        __syncthreads();
-+        if (tid == 0) st_sys(hd2 + s, (int)tgt);
-+        if (s == 0) {   // set CTA 0 raises the per-(token,k) combine flags of the helper rows once all 16 pushed
-+          for (;;) {
-+            const int ok = tid < 16 ? (ld_acq_sys(hd2 + tid) >= tgt) : 1;
-+            if (__syncthreads_and(ok)) break;
-+            __builtin_amdgcn_s_sleep(SLEEP_SYS);
-+          }
-+          const int* hl = (const int*)(a.hbuf + HB_LIST + h * 512);
-+          for (int i = tid; i < n; i += NTH) {
-+            const int code = __hip_atomic_load((int*)hl + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-+            const int sr = code >> 16, t = (code >> 3) & 255, k = code & 7;
-+            st_sys(a.cflag[sr] + t * 8 + k, (int)tgt);
-+          }
-+        }
-+      }
-+    }
-+  }
-+#endif
 +  if (pfx == 0x9e3779b9u && ep == 0xffffffffu) a.st[b] = pfx;  // keep the prefetch loads alive
 +  TS(5);
 +  // ============================ combine: token b ============================
 +#ifndef PCOMB
 +#define PCOMB 0
-+#endif
-+#if CQ8 && PCOMB
-+#error "CQ8 needs PCOMB=0 (bf16 progressive combine)"
 +#endif
 +  if (PCOMB && b < M) {   // progressive combine: accumulate each (t,k) slot as soon as its flag is up
 +    float acc[16];
@@ -2313,9 +1859,6 @@ index 0000000..d6bdac3
 +      if (done == 0xffu) break;
 +      __builtin_amdgcn_s_sleep(SLEEP_SYS);
 +    }
-+#if TSW > 8
-+    TS(13);
-+#endif
 +    unsigned o[8];
 +#pragma unroll
 +    for (int i = 0; i < 8; i++) o[i] = (unsigned)f2bf(acc[2 * i]) | ((unsigned)f2bf(acc[2 * i + 1]) << 16);
@@ -2345,9 +1888,6 @@ index 0000000..d6bdac3
 +      if (__syncthreads_and(ok)) break;
 +      __builtin_amdgcn_s_sleep(SLEEP_CMB);
 +    }
-+#if TSW > 8
-+    TS(13);
-+#endif
 +    float acc[16];
 +#pragma unroll
 +    for (int c = 0; c < 16; c++) acc[c] = 0.f;
@@ -2425,9 +1965,6 @@ index 0000000..d6bdac3
 +  hipLaunchKernelGGL(xcc_probe, dim3(nblk), dim3(64), 0, at::cuda::getCurrentCUDAStream(), (int*)out);
 +}
 +
-+#if G2F8 && (KS || HELP || XH || G2D || AX2 || ROTK || (WNB2 != 2 && WNB2 != 3) || !EPIC || !EPI_LDS || DIRECTX != 1 || XCP || !G1SC || !G2RT || G2_FAST != 1)
-+#error "G2F8 needs the default single-pass-table path (KS HELP XH G2D AX2 ROTK XCP WD1H off, WNB2 2, EPIC/EPI_LDS/G1SC/G2RT on)"
-+#endif
 +#if SS2 && (XX2 || XH || XCP || !G1SC || WNB1 != 2)
 +#error "SS2 needs XX2=0 XH=0 XCP=0 G1SC=1 WNB1=2"
 +#endif

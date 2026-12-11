@@ -4,6 +4,7 @@
  "launches": 1,
  "max_error": null,
  "model": "Qwen3-32B attention",
+ "pruned": {},
  "signature": {
   "op": "attn",
   "shape": {

@@ -4,6 +4,12 @@
  "launches": 1,
  "max_error": 0.0437,
  "model": "Qwen3-235B-A22B MoE layer shape",
+ "pruned": {
+  "kernel_src/mega_moe.hip": [
+   2435,
+   1972
+  ]
+ },
  "signature": {
   "op": "moe",
   "shape": {
@@ -15,6 +21,6 @@
   },
   "split": "ep8"
  },
- "source": "GEAK mode=mega baac367a, 2026-12-10, t64 final mega_ab 8 pairs (t32 1.676, t128 1.933)",
+ "source": "GEAK mode=mega baac367a, 2026-12-10, final mega_ab t64 (t32 1.676, t128 1.933), 8 pairs",
  "speedup": 1.809
 }

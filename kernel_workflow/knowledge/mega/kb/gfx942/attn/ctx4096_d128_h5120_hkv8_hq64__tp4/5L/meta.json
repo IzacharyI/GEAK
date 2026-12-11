@@ -4,6 +4,7 @@
  "launches": 5,
  "max_error": null,
  "model": "Qwen3-32B attention",
+ "pruned": {},
  "signature": {
   "op": "attn",
   "shape": {
@@ -15,6 +16,6 @@
   },
   "split": "tp4"
  },
- "source": "GEAK mode=mega b7ecbef1, 2026-12-10 r3, same-time rescore m64",
+ "source": "GEAK mode=mega b7ecbef1, 2026-12-10 r3, same-time rescore m64 (kept: 18% over 1L)",
  "speedup": 1.447
 }
