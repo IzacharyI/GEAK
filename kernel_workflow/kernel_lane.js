@@ -2649,7 +2649,7 @@ let megaKbSeeds = [], megaSeedChecks = [], megaDelivered = {};
 // operator's signature (op, shape, split, gfx). An exact match is a seed lane like a stored version; a related one
 // (same op, another shape or split) is only listed to the lead (RELATED), never applied. mega_kb=off reads nothing.
 // Full versions live outside the repo (beside the experience store, or a shared store); the repo ships the verified
-// device parts (knowledge/mega/parts/<gfx>) and an index. Each run promotes its deliverables (best per rung).
+// device parts (knowledge/mega/device_parts/<gfx>) and an index. Each run promotes its deliverables (best per rung).
 const MEGA_KB = ['off', 'related', 'parts'].includes(String(A.mega_kb || '')) ? String(A.mega_kb) : 'on';
 const MEGA_KB_DIR = String(A.mega_kb_dir || (KB_ARTIFACTS_DIR ? `${KB_ARTIFACTS_DIR}/mega` : ''));
 const MEGA_KB_WRITE = MEGA_KB !== 'off' && String(A.mega_kb_write || 'on') !== 'off' && !!MEGA_KB_DIR;
@@ -2661,7 +2661,7 @@ async function megaReadKb() {
   const r = await megaRun(`python3 ${WORKFLOW_DIR}/scripts/mega_kb.py resolve ` +
     `--root ${shq(MEGA_KB_DIR || '/nonexistent')} ` +
     `--case ${shq(KERNEL_PATH_ORIG)} --gfx ${gfx} --out ${EVAL_DIR}/kb_mega ` +
-    `--parts ${shq(`${WORKFLOW_DIR}/knowledge/mega/parts/${gfx}`)}` +
+    `--parts ${shq(`${WORKFLOW_DIR}/knowledge/mega/device_parts/${gfx}`)}` +
     `${MEGA_KB === 'related' ? ' --related-only' : MEGA_KB === 'parts' ? ' --parts-only' : ''}`, 'mega:kb');
   let j = {};
   try { j = JSON.parse(String((r && r.out) || '').trim().split('\n').pop()); } catch (e) { return; }

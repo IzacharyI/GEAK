@@ -458,7 +458,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
     'mega:seed': { ok: true, out: 'a'.repeat(40) }, 'mega:plan r1': { lanes: [{ lane_id: 'x', goal: 'g' }] } } });
   await ex.MEGA_STRATEGY.beforeRound(1);
   const kbc = ex.calls.find((c) => c.label === 'mega:kb');
-  ok(kbc && /mega_kb\.py resolve --root '\/kb\/mega' --case '\/case' --gfx gfx942 .*--parts '\/wf\/knowledge\/mega\/parts\/gfx942'/.test(kbc.prompt) &&
+  ok(kbc && /mega_kb\.py resolve --root '\/kb\/mega' --case '\/case' --gfx gfx942 .*--parts '\/wf\/knowledge\/mega\/device_parts\/gfx942'/.test(kbc.prompt) &&
     ex.lanes().some((l) => l.id === 'kb_1l'), 'an exact signature match becomes a seed lane, verified like any head');
   await ex.MEGA_STRATEGY.plan(1, 99, { left: 40000 });
   ok(!/RELATED/.test(ex.calls.find((c) => c.label === 'mega:plan r1').prompt), 'with an exact match, related versions are not listed');
