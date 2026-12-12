@@ -4,10 +4,20 @@
   "launches": 1,
   "model": "Qwen3-30B-A3B attention",
   "op": "attn",
-  "sha256": "882d277e656daa5d",
+  "sha256": "d4a801f636f259f3",
   "signature": "ctx4096_d128_h2048_hkv4_hq32__tp2",
-  "source": "GEAK mode=mega 37bd2f6b, 2026-12-10 r3, same-time rescore m64 (6L 1.401 not kept: within 3%)",
-  "speedup": 1.358
+  "source": "GEAK mode=mega 56724059 C2 (cold), 2026-12-12, same-time rescore m64",
+  "speedup": 1.52
+ },
+ {
+  "gfx": "gfx942",
+  "launches": 5,
+  "model": "Qwen3-30B-A3B attention",
+  "op": "attn",
+  "sha256": "50b7328e3877cdc4",
+  "signature": "ctx4096_d128_h2048_hkv4_hq32__tp2",
+  "source": "GEAK mode=mega 56724059 E2, 2026-12-12, same-time rescore m64",
+  "speedup": 1.505
  },
  {
   "gfx": "gfx942",
