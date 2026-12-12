@@ -40,16 +40,10 @@ def test_signature_and_resolve(tmp_path):
     assert run('resolve', '--root', root, '--case', ep8, '--gfx', 'gfx950', '--out', str(tmp_path / 'o4'))['exact'] == []
 
 
-def test_shipped_tree_is_well_formed():
-    n = 0
-    for dirpath, _, files in os.walk(TREE):
-        if 'meta.json' in files:
-            m = json.load(open(os.path.join(dirpath, 'meta.json')))
-            assert m['signature']['op'] in ('attn', 'moe') and m['model'] and m['speedup'] > 1 and m['launches'] >= 1
-            assert os.path.basename(dirpath) == f"{m['launches']}L"
-            assert os.path.getsize(os.path.join(dirpath, 'patch.diff')) > 0
-            n += 1
-    assert n >= 1
+def test_shipped_index_is_well_formed():
+    rows = json.load(open(os.path.join(os.path.dirname(TREE), 'kb_index.json')))
+    assert rows and all(r['op'] in ('attn', 'moe') and r['model'] and r['speedup'] > 1 and r['launches'] >= 1
+                        and len(r['sha256']) == 16 and r['signature'] for r in rows)
 
 
 def test_prune_keeps_build_knobs_and_preprocessing(tmp_path):

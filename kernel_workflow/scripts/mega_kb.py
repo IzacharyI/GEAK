@@ -14,6 +14,7 @@ flags, context) + split (tp<n> | ep<n>). A case states it in meta.json `case`, e
     exact    same op, shape and split, same gfx: the patch is a seed lane, applied and verified in the run;
     related  same op and gfx, another shape or split: listed to the lead, never applied (a lane may port it).
 
+    mega_kb.py index    --root R --out FILE      (the repo's kb_index.json: what exists, where, how fast)
     mega_kb.py sig      --case DIR
     mega_kb.py resolve  --root R --case DIR --gfx G --out DIR [--related-only] [--top 3]
     mega_kb.py promote  --root R --case DIR --gfx G --patch P --launches N --speedup X [--report F] [--max-error E]
@@ -167,9 +168,10 @@ def cmd_sig(a):
 
 
 def cmd_resolve(a):
+    parts = a.parts if a.parts and os.path.isfile(os.path.join(a.parts, 'README.md')) else ''
     sig, _ = case_signature(a.case)
-    if not sig:
-        return {'reason': 'no_signature', 'exact': [], 'related': []}
+    if not sig or a.parts_only:
+        return {'reason': 'parts_only' if sig else 'no_signature', 'exact': [], 'related': [], 'parts': parts}
     exact, related = [], []
     for e in entries(a.root, a.gfx, sig['op']):
         if e.get('signature') == sig:
@@ -200,7 +202,7 @@ def cmd_resolve(a):
     return {'reason': 'ok', 'signature': sig,
             'exact': [{'rung': int(e['launches']), 'speedup': float(e['speedup']), 'patch': e['patch'],
                        'model': e.get('model', ''), 'dir': e['dir']} for e in ([] if a.related_only else exact)],
-            'related': out_rel}
+            'related': out_rel, 'parts': parts}
 
 
 def cmd_promote(a):
@@ -295,6 +297,21 @@ def clean_patch(case_dir, patch, gfx):
     return diff, report
 
 
+def cmd_index(a):
+    """One line per stored version (signature, rung, result, patch digest): what exists and where, no prose."""
+    import hashlib
+    rows = []
+    for gfx in sorted(os.listdir(a.root)) if os.path.isdir(a.root) else []:
+        for op in ('attn', 'moe'):
+            for e in entries(a.root, gfx, op):
+                rows.append({'gfx': gfx, 'op': op, 'signature': slug(e['signature']), 'model': e.get('model', ''),
+                             'launches': int(e['launches']), 'speedup': float(e['speedup']),
+                             'sha256': hashlib.sha256(open(e['patch'], 'rb').read()).hexdigest()[:16],
+                             'source': e.get('source', '')})
+    json.dump(rows, open(a.out, 'w'), indent=1, sort_keys=True)
+    return {'reason': 'ok', 'entries': len(rows), 'out': a.out}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -305,6 +322,11 @@ def main():
         r.add_argument(k, required=True)
     r.add_argument('--related-only', action='store_true')
     r.add_argument('--top', type=int, default=3)
+    r.add_argument('--parts', default='', help='verified device parts for this gfx (listed when it has a README.md)')
+    r.add_argument('--parts-only', action='store_true', help='list the parts only (no exact or related versions)')
+    x = sub.add_parser('index')
+    x.add_argument('--root', required=True)
+    x.add_argument('--out', required=True)
     p = sub.add_parser('promote')
     for k in ('--root', '--case', '--gfx', '--patch'):
         p.add_argument(k, required=True)
@@ -315,7 +337,7 @@ def main():
     p.add_argument('--source', default='')
     p.add_argument('--clean', action='store_true', help='drop dead-knob branches, verified by preprocessed equality')
     a = ap.parse_args()
-    res = {'sig': cmd_sig, 'resolve': cmd_resolve, 'promote': cmd_promote}[a.cmd](a)
+    res = {'sig': cmd_sig, 'resolve': cmd_resolve, 'promote': cmd_promote, 'index': cmd_index}[a.cmd](a)
     print(json.dumps(res, separators=(',', ':')))
     return 0
 

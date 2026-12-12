@@ -24,9 +24,9 @@ whatever of theirs helps (`git -C LANE_TREE fetch <tree> <head>`).
 - Know where the time goes when it decides your next step. With several launches, split it per kernel with the
   profiler. In one kernel stages overlap: time them inside (timestamps) only when you need to locate a bottleneck,
   e.g. progress stalled; an instrumented build's time is never a score. Put the split in `note`.
-- Your numbers steer; an independent verify decides. `AB_CMD`, when given, is the verifier's own script on your
-  committed `HEAD` (2 pairs, a few lines out): its target ratio is your `author_score`. Iterate faster as
-  `SKILL_DIR/knowledge/mega/measure.md` says, but report `AB_CMD`'s number.
+- Your numbers steer; an independent verify decides. `PARTS`, when given: verified device parts with tests (README).
+  `AB_CMD`, when given, is the verifier's own script on your committed `HEAD` (2 pairs, a few lines out): its target
+  ratio is your `author_score`. Iterate faster as `SKILL_DIR/knowledge/mega/measure.md` says; report `AB_CMD`'s.
 
 ## Outputs
 

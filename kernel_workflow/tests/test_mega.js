@@ -458,7 +458,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
     'mega:seed': { ok: true, out: 'a'.repeat(40) }, 'mega:plan r1': { lanes: [{ lane_id: 'x', goal: 'g' }] } } });
   await ex.MEGA_STRATEGY.beforeRound(1);
   const kbc = ex.calls.find((c) => c.label === 'mega:kb');
-  ok(kbc && /mega_kb\.py resolve --root '\/wf\/knowledge\/mega\/kb' --case '\/case' --gfx gfx942/.test(kbc.prompt) &&
+  ok(kbc && /mega_kb\.py resolve --root '\/kb\/mega' --case '\/case' --gfx gfx942 .*--parts '\/wf\/knowledge\/mega\/parts\/gfx942'/.test(kbc.prompt) &&
     ex.lanes().some((l) => l.id === 'kb_1l'), 'an exact signature match becomes a seed lane, verified like any head');
   await ex.MEGA_STRATEGY.plan(1, 99, { left: 40000 });
   ok(!/RELATED/.test(ex.calls.find((c) => c.label === 'mega:plan r1').prompt), 'with an exact match, related versions are not listed');
@@ -504,7 +504,7 @@ const good = () => ({ correctness: 'pass', graph_replay: 'pass',
   const lines = frags.concat(path.join(WF, 'knowledge', 'mega', 'measure.md'))
     .reduce((n, f) => n + fs.readFileSync(f, 'utf8').split('\n').length, 0);
   ok(lines < 150, `role fragments + measure skill stay small (${lines} lines)`);
-  ok(block.split('\n').length < 590, `the mega block stays small (${block.split('\n').length} lines)`);
+  ok(block.split('\n').length < 600, `the mega block stays small (${block.split('\n').length} lines)`);
   ok(block.split('\n').every((l) => l.length <= 120), 'the mega block keeps lines within 120 characters');
 
   console.log(failed ? `\nFAIL: ${failed}` : '\nall passed');

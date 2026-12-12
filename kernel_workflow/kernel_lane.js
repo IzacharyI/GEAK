@@ -2648,15 +2648,21 @@ let megaKbSeeds = [], megaSeedChecks = [], megaDelivered = {};
 // Offline knowledge shipped with the workflow (knowledge/mega/kb, scripts/mega_kb.py): verified code addressed by the
 // operator's signature (op, shape, split, gfx). An exact match is a seed lane like a stored version; a related one
 // (same op, another shape or split) is only listed to the lead (RELATED), never applied. mega_kb=off reads nothing.
-const MEGA_KB = ['off', 'related'].includes(String(A.mega_kb || '')) ? String(A.mega_kb) : 'on';
-const MEGA_KB_DIR = String(A.mega_kb_dir || `${WORKFLOW_DIR}/knowledge/mega/kb`);
-let megaRelated = [], megaKbRead = false;
+// Full versions live outside the repo (beside the experience store, or a shared store); the repo ships the verified
+// device parts (knowledge/mega/parts/<gfx>) and an index. Each run promotes its deliverables (best per rung).
+const MEGA_KB = ['off', 'related', 'parts'].includes(String(A.mega_kb || '')) ? String(A.mega_kb) : 'on';
+const MEGA_KB_DIR = String(A.mega_kb_dir || (KB_ARTIFACTS_DIR ? `${KB_ARTIFACTS_DIR}/mega` : ''));
+const MEGA_KB_WRITE = MEGA_KB !== 'off' && String(A.mega_kb_write || 'on') !== 'off' && !!MEGA_KB_DIR;
+let megaRelated = [], megaKbRead = false, megaParts = '';
 async function megaReadKb() {
   if (megaKbRead || MEGA_KB === 'off' || !KERNEL_PATH_ORIG) return;
   megaKbRead = true;
-  const r = await megaRun(`python3 ${WORKFLOW_DIR}/scripts/mega_kb.py resolve --root ${shq(MEGA_KB_DIR)} ` +
-    `--case ${shq(KERNEL_PATH_ORIG)} --gfx ${GFX || 'gfx942'} --out ${EVAL_DIR}/kb_mega` +
-    `${MEGA_KB === 'related' ? ' --related-only' : ''}`, 'mega:kb');
+  const gfx = GFX || 'gfx942';
+  const r = await megaRun(`python3 ${WORKFLOW_DIR}/scripts/mega_kb.py resolve ` +
+    `--root ${shq(MEGA_KB_DIR || '/nonexistent')} ` +
+    `--case ${shq(KERNEL_PATH_ORIG)} --gfx ${gfx} --out ${EVAL_DIR}/kb_mega ` +
+    `--parts ${shq(`${WORKFLOW_DIR}/knowledge/mega/parts/${gfx}`)}` +
+    `${MEGA_KB === 'related' ? ' --related-only' : MEGA_KB === 'parts' ? ' --parts-only' : ''}`, 'mega:kb');
   let j = {};
   try { j = JSON.parse(String((r && r.out) || '').trim().split('\n').pop()); } catch (e) { return; }
   for (const e of j.exact || []) {
@@ -2666,7 +2672,9 @@ async function megaReadKb() {
     megaKbSeeds.push({ id: `kb_${e.rung}l`, patch: e.patch, speedup: e.speedup, direction: dir, exp_dir: '' });
   }
   megaRelated = (j.exact || []).length ? [] : (j.related || []);
-  log(`Mega: offline knowledge ${j.reason || '?'}: ${(j.exact || []).length} exact, ${megaRelated.length} related.`);
+  megaParts = String(j.parts || '');
+  log(`Mega: offline knowledge ${j.reason || '?'}: ${(j.exact || []).length} exact, ${megaRelated.length} related` +
+    `${megaParts ? ', parts' : ''}.`);
 }
 // Headroom: each verified speedup as the share it reaches of the lead's lower bound for the target case.
 let megaFloor = null;
@@ -2975,6 +2983,7 @@ const MEGA_STRATEGY = {
       BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score, per_case: megaBest.per_case },
       FLOOR: megaFloor && { ...megaFloor, best_pct: megaBest ? megaFloorPct(megaBest.score) : null },
       ...(round === 1 && megaRelated.length ? { RELATED: megaRelated } : {}),
+      ...(megaParts ? { PARTS: megaParts } : {}),
       BASELINE_PER_CASE, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS, LANE_MIN_ATTEMPTS: MEGA_MIN_ATTEMPTS,
       MINUTES_LEFT: Number.isFinite(pre.left) ? Math.round(pre.left / 60) : null, COMMANDMENT,
       SKILL_DIR: WORKFLOW_DIR,
@@ -3041,6 +3050,7 @@ const MEGA_STRATEGY = {
         REGRESSION_FLOORS: MEGA_FLOORS, GPU_ID: megaGpus(), GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob),
         SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, BASELINE_PER_CASE, OUTPUT_DIR: `${EVAL_DIR}/round_${round}/${l.id}`,
         ...(megaScripted() ? { AB_CMD: megaAuthorAb(l, round) } : {}), ...(tools.dev ? { DEV_CMD: bench.dev_cmd } : {}),
+        ...(megaParts ? { PARTS: megaParts } : {}),
         codebase_context: `${EVAL_DIR}/codebase_context.md`,
       }), { phase: 'Optimize', label: `mega:author r${round} ${l.id}`, schema: MEGA_AUTHOR_SCHEMA,
         timeout_ms: (turnS + 900) * 1000, timeout_marker: true, max_retries: 1 });
@@ -4916,6 +4926,16 @@ ${warm_start.exp_dir ? ` \\\n  --parent ${JSON.stringify(warm_start.exp_dir)}` :
   const fz = MEGA && megaDelivered.fused;   // mode=mega: the most fused version that beats the baseline, its own entry
   if (fz && fz.score > 1.0) {
     log(`[kb] fused entry: ${JSON.stringify(await kbWrite(fz.patch, fz.score, megaDirection(fz.n)))}`);
+  }
+  // mode=mega: the deliverables enter the signature-keyed tree (best per rung, dead knobs pruned and verified).
+  const fast = MEGA && megaDelivered.fast;
+  for (const [p, s, n] of MEGA_KB_WRITE && KERNEL_PATH_ORIG ? [...(fast && cumulative > 1 ? [[`${EVAL_DIR}/final_patch.diff`,
+    cumulative, fast.n]] : []), ...(fz && fz.score > 1 ? [[fz.patch, fz.score, fz.n]] : [])] : []) {
+    if (!n) continue;
+    const r = await megaRun(`python3 ${WORKFLOW_DIR}/scripts/mega_kb.py promote --root ${shq(MEGA_KB_DIR)} --case ` +
+      `${shq(KERNEL_PATH_ORIG)} --gfx ${GFX || 'gfx942'} --patch ${shq(p)} --launches ${n} --speedup ${s.toFixed(4)} ` +
+      `--clean --source ${shq(`GEAK mode=mega ${EVAL_DIR}`)}`, `mega:kb promote ${n}L`);
+    log(`[kb] mega tree ${n}L: ${String((r && r.out) || '').trim().split('\n').pop()}`);
   }
   const remoteWrite = (kb_written && kb_written.remote) || null;
   if (remoteWrite) {
