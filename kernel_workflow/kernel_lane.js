@@ -2662,7 +2662,8 @@ async function megaReadKb() {
     `--root ${shq(MEGA_KB_DIR || '/nonexistent')} ` +
     `--case ${shq(KERNEL_PATH_ORIG)} --gfx ${gfx} --out ${EVAL_DIR}/kb_mega ` +
     `--parts ${shq(`${WORKFLOW_DIR}/knowledge/mega/device_parts/${gfx}`)}` +
-    `${MEGA_KB === 'related' ? ' --related-only' : MEGA_KB === 'parts' ? ' --parts-only' : ''}`, 'mega:kb');
+    `${MEGA_KB === 'related' ? ' --related-only' : MEGA_KB === 'parts' ? ' --parts-only' : ''}` +
+    `${String(A.mega_kb_related_any) === 'true' ? ' --related-any' : ''}`, 'mega:kb');
   let j = {};
   try { j = JSON.parse(String((r && r.out) || '').trim().split('\n').pop()); } catch (e) { return; }
   for (const e of j.exact || []) {

@@ -12,7 +12,8 @@ flags, context) + split (tp<n> | ep<n>). A case states it in meta.json `case`, e
 `mega_moe_ep8:h=4096,inter=1536,E=128,topk=8,fp8_blockscale`. Two uses:
 
     exact    same op, shape and split, same gfx: the patch is a seed lane, applied and verified in the run;
-    related  same op and gfx, another shape or split: listed to the lead, never applied (a lane may port it).
+    related  same op, shape and gfx at another split (e.g. EP8 -> EP4): listed to the lead, never applied (a lane may
+             port it); other shapes (other models) only with --related-any.
 
     mega_kb.py index    --root R --out FILE      (the repo's kb_index.json: what exists, where, how fast)
     mega_kb.py sig      --case DIR
@@ -178,7 +179,8 @@ def cmd_resolve(a):
             exact.append(e)
         else:
             e['closeness'] = closeness(sig, e['signature'])
-            related.append(e)
+            if a.related_any or e['closeness'] == 3:   # default: the same shape at another split only
+                related.append(e)
     exact.sort(key=lambda e: -float(e.get('speedup', 0)))
     # Related: per other case, its fastest version and its fewest-launch version; closest cases first.
     by_case = {}
@@ -321,6 +323,9 @@ def main():
     for k in ('--root', '--case', '--gfx', '--out'):
         r.add_argument(k, required=True)
     r.add_argument('--related-only', action='store_true')
+    r.add_argument('--related-any', action='store_true',
+                   help='also list other shapes (other models); off by default: on Qwen3-30B TP2 two runs given '
+                        'Qwen3-32B TP4 code ended 0.15-0.17x below cold runs, while EP8 -> EP4 of one model gained +0.23x')
     r.add_argument('--top', type=int, default=3)
     r.add_argument('--parts', default='', help='verified device parts for this gfx (listed when it has a README.md)')
     r.add_argument('--parts-only', action='store_true', help='list the parts only (no exact or related versions)')

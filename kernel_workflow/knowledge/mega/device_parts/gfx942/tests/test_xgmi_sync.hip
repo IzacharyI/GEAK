@@ -43,8 +43,12 @@ template <int WS>
 static int run_peer(const char* name) {
   Peers<WS> p;
   for (int d = 0; d < WS; d++) {
-    HIPCHECK(hipMalloc(&p.data[d], 2 * WS * N * sizeof(int))); HIPCHECK(hipMemset(p.data[d], 0, 2 * WS * N * sizeof(int)));
-    HIPCHECK(hipMalloc(&p.flag[d], WS * sizeof(int))); HIPCHECK(hipMemset(p.flag[d], 0, WS * sizeof(int)));
+    // peer memory must be uncached (the precondition of peer_signal/peer_wait_all; mori's shmem heap is): with cached
+    // hipMalloc a writer's stores can sit in its own XCD's L2 and a reader on another XCD sees stale data
+    HIPCHECK(hipExtMallocWithFlags((void**)&p.data[d], 2 * WS * N * sizeof(int), hipDeviceMallocUncached));
+    HIPCHECK(hipMemset(p.data[d], 0, 2 * WS * N * sizeof(int)));
+    HIPCHECK(hipExtMallocWithFlags((void**)&p.flag[d], WS * sizeof(int), hipDeviceMallocUncached));
+    HIPCHECK(hipMemset(p.flag[d], 0, WS * sizeof(int)));
   }
   unsigned* st; int* err;
   HIPCHECK(hipMalloc(&st, WS * 4)); HIPCHECK(hipMemset(st, 0, WS * 4));
